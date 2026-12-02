@@ -30,6 +30,14 @@ func (p *Proxy) interceptorFor() *Interceptor {
 	return p.interceptor
 }
 
+// SetBlockCallback lets the caller route a host the moment its block page is
+// seen. The Linux supervisor uses it to add the host's routes before the retry.
+func (p *Proxy) SetBlockCallback(fn func(host, evidence string)) {
+	p.mu.Lock()
+	p.blockFn = fn
+	p.mu.Unlock()
+}
+
 // serveMITM terminates TLS for one CONNECT, reads the real request, and watches
 // the response for an appliance block page. A block marks the host and the
 // request is retried through the exit so the user does not see the page.
@@ -279,7 +287,11 @@ func (p *Proxy) markBlocked(host, evidence string) {
 	if err := p.profile.Save(p.path); err != nil {
 		p.log.Printf("proxy: save profile after block: %v", err)
 	}
+	fn := p.blockFn
 	p.mu.Unlock()
+	if fn != nil {
+		fn(host, evidence)
+	}
 }
 
 func isHTMLResponse(contentType string) bool {

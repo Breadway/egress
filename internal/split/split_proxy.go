@@ -558,6 +558,9 @@ type Proxy struct {
 	overrides     Overrides
 	interceptor   *Interceptor
 	upstreamRoots *x509.CertPool
+	// blockFn lets the supervisor add the host's routes before the retry, so
+	// a blocked host on Linux actually leaves through the tunnel.
+	blockFn func(host, evidence string)
 
 	probe     func(context.Context, string, ProbeOptions) ProbeResult
 	dial      func(context.Context, string, string) (net.Conn, error)

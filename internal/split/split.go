@@ -49,6 +49,9 @@ type Controller struct {
 	// served maps a blocked domain to the exit Charon assigned it. It is the
 	// primary signal because anycast addresses can differ from Charon's.
 	served map[string]string
+	// resolve turns a host into the addresses to route. Tests inject it;
+	// production uses the client resolver.
+	resolve func(context.Context, string) ([]net.IP, error)
 	// shareReports controls outbound learning only. The feed is still read, so
 	// a device that stops sharing keeps receiving the circle's blocks.
 	shareReports atomic.Bool
@@ -272,6 +275,39 @@ func (c *Controller) PrefixExits(prefixes []string) map[string][]string {
 		out[exit] = append(out[exit], p)
 	}
 	return out
+}
+
+// MarkBlocked records a host seen behind a filter's block page and routes its
+// addresses through the tunnel so the interception proxy's retry leaves the
+// network. The evidence string names the filter whose page was detected.
+func (c *Controller) MarkBlocked(host, evidence string) {
+	host = core.NormalizeDomain(host)
+	if host == "" {
+		return
+	}
+	if evidence == "" {
+		evidence = string(EvidenceInterceptPage)
+	}
+	now := time.Now()
+	c.mu.Lock()
+	c.profile.AddBlocked(host, Evidence(evidence), now)
+	c.saveLocked()
+	resolve := c.resolve
+	c.mu.Unlock()
+
+	if resolve == nil {
+		resolve = core.LookupHost
+	}
+	ips, err := resolve(context.Background(), host)
+	if err != nil || len(ips) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.trackIPsLocked(host, ips)
+	c.mu.Unlock()
+	if c.routes != nil {
+		c.routes.Add(ips, 0, time.Now())
+	}
 }
 
 // tunnelStatus fetches the same URL over the tunnel interface. Split mode

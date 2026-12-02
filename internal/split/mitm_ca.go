@@ -1,6 +1,7 @@
 package split
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -243,9 +244,17 @@ func (i *Interceptor) leaf(host string) (*tls.Certificate, error) {
 // process. Browsers that use the Windows store (Chrome, Edge, Brave) trust it
 // after a restart; Firefox needs its own setting.
 func (i *Interceptor) Install() error {
-	if runtime.GOOS != "windows" {
-		return errors.New("TLS interception is Windows only")
+	switch runtime.GOOS {
+	case "windows":
+		return i.installWindows()
+	case "linux":
+		return i.installLinux()
+	default:
+		return errors.New("TLS interception is not supported on this platform")
 	}
+}
+
+func (i *Interceptor) installWindows() error {
 	path := filepath.Join(i.dir, mitmCAPEM)
 	if err := os.WriteFile(path, i.caPEM, 0644); err != nil {
 		return err
@@ -257,16 +266,108 @@ func (i *Interceptor) Install() error {
 	return nil
 }
 
-// Trusted reports whether the CA is already in the machine root store. It is
+var linuxAnchorDirs = []string{
+	"/etc/ca-certificates/trust-source/anchors",
+	"/usr/local/share/ca-certificates",
+	"/etc/pki/ca-trust/source/anchors",
+}
+
+// installLinux adds the CA to the system trust store (p11-kit on Arch,
+// ca-certificates elsewhere) and, when certutil is available, to the invoking
+// user's NSS database, which Chromium reads.
+func (i *Interceptor) installLinux() error {
+	written := ""
+	for _, dir := range linuxAnchorDirs {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(dir, "egress-mitm.crt"), i.caPEM, 0644); err != nil {
+			return err
+		}
+		written = dir
+		break
+	}
+	if written == "" {
+		return errors.New("no system CA anchor directory found")
+	}
+	switch written {
+	case "/etc/ca-certificates/trust-source/anchors":
+		_ = exec.Command("trust", "extract-compat").Run()
+	case "/usr/local/share/ca-certificates":
+		_ = exec.Command("update-ca-certificates").Run()
+	case "/etc/pki/ca-trust/source/anchors":
+		_ = exec.Command("update-ca-trust", "extract").Run()
+	}
+	if err := i.installNSS(); err != nil {
+		return fmt.Errorf("system anchor installed, but the browser NSS step failed: %w", err)
+	}
+	return nil
+}
+
+func (i *Interceptor) installNSS() error {
+	certutil, err := exec.LookPath("certutil")
+	if err != nil {
+		// The system anchor is enough for browsers that use the system store.
+		return nil
+	}
+	home := ""
+	if user := strings.TrimSpace(os.Getenv("SUDO_USER")); user != "" && user != "root" {
+		if info, err := os.Stat(filepath.Join("/home", user)); err == nil && info.IsDir() {
+			home = filepath.Join("/home", user)
+		}
+	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if home == "" {
+		return errors.New("no home directory for the NSS database")
+	}
+	nss := filepath.Join(home, ".pki", "nssdb")
+	if err := os.MkdirAll(nss, 0700); err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(nss, "cert9.db")); err != nil {
+		_ = exec.Command(certutil, "-N", "--empty-password", "-d", "sql:"+nss).Run()
+	}
+	pemPath := filepath.Join(i.dir, mitmCAPEM)
+	if err := os.WriteFile(pemPath, i.caPEM, 0644); err != nil {
+		return err
+	}
+	out, err := exec.Command(certutil, "-d", "sql:"+nss, "-A", "-t", "C,,", "-n", "egress interception", "-i", pemPath).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("certutil: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// Trusted reports whether the CA is already in the platform trust store. It is
 // best-effort: a failure only means the operator should install it again.
 func (i *Interceptor) Trusted() bool {
-	if runtime.GOOS != "windows" {
+	switch runtime.GOOS {
+	case "windows":
+		return i.trustedWindows()
+	case "linux":
+		return i.trustedLinux()
+	default:
 		return false
 	}
+}
+
+func (i *Interceptor) trustedWindows() bool {
 	thumb := i.thumbprint()
 	out, err := exec.Command("certutil", "-store", "Root", thumb).CombinedOutput()
 	if err != nil {
 		return false
 	}
 	return strings.Contains(strings.ToUpper(string(out)), thumb)
+}
+
+func (i *Interceptor) trustedLinux() bool {
+	for _, dir := range linuxAnchorDirs {
+		data, err := os.ReadFile(filepath.Join(dir, "egress-mitm.crt"))
+		if err == nil && bytes.Equal(data, i.caPEM) {
+			return true
+		}
+	}
+	return false
 }

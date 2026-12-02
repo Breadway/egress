@@ -25,7 +25,9 @@ toggle.
   `mitm-ca.key` in the egress profile directory and is never sent anywhere.
 - `egress proxy --install-ca` adds the CA to the Windows machine root store.
   Chrome, Edge and Brave use that store. Firefox needs
-  `security.enterprise_roots.enabled` set to true, or its own import.
+  `security.enterprise_roots.enabled` set to true, or its own import. On Linux
+  `egress intercept --install-ca` writes a p11-kit anchor and the invoking
+  user's NSS database instead.
 - Every leaf certificate is generated in memory for the requested host and
   cached for 30 days. Nothing is written to disk per host.
 - Anyone who can read the CA key can impersonate any site to this browser.
@@ -46,6 +48,24 @@ egress proxy --install-ca
 That installs the CA and writes the `intercept-tls` marker so the login
 autostart picks it up. Restart the browser. The proxy logs
 `TLS interception enabled for non-blocked hosts` when it is active.
+
+On Linux:
+
+```sh
+sudo egress intercept --install-ca
+sudo systemctl restart egress
+```
+
+The supervisor then runs the local proxy on `127.0.0.1:1081`. Point the browser
+or the system proxy at `http://127.0.0.1:1081/proxy.pac`, or at host
+`127.0.0.1` port `1081`. The install writes the system anchor, runs the
+platform update (`trust extract-compat` on Arch), and adds the CA to the
+invoking user's `~/.pki/nssdb` when `certutil` is available. Close the browser
+before the install so the NSS database can be updated, then reopen it.
+
+A block seen on Linux calls the split controller's `MarkBlocked`, which adds
+the host's routes before the retry. That is what makes the retry leave through
+the tunnel instead of going direct again.
 
 To disable, delete `intercept-tls` from
 `C:\ProgramData\egress\` and remove the certificate from the machine root
