@@ -552,10 +552,12 @@ type Proxy struct {
 	network    string
 	log        *log.Logger
 
-	mu        sync.Mutex
-	profile   *Profile
-	path      string
-	overrides Overrides
+	mu            sync.Mutex
+	profile       *Profile
+	path          string
+	overrides     Overrides
+	interceptor   *Interceptor
+	upstreamRoots *x509.CertPool
 
 	probe     func(context.Context, string, ProbeOptions) ProbeResult
 	dial      func(context.Context, string, string) (net.Conn, error)
@@ -808,7 +810,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this proxy only supports CONNECT", http.StatusMethodNotAllowed)
 		return
 	}
-	host, _, err := net.SplitHostPort(r.Host)
+	host, port, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		http.Error(w, "bad target", http.StatusBadRequest)
 		return
@@ -817,6 +819,13 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	mode := p.decide(ctx, host)
+	// A host that is already known-blocked goes straight to the exit. An
+	// allowed or unknown host is intercepted so a path or category block on
+	// the actual URL can be seen.
+	if port == "443" && mode != StateBlocked && p.interceptorFor() != nil {
+		p.serveMITM(w, r, host, r.Host)
+		return
+	}
 	var upstream net.Conn
 	if mode == StateBlocked && p.tunnelReady() {
 		// Routed into the tunnel: dial directly and let WireGuard carry it.

@@ -25,6 +25,10 @@ var (
 	embeddedSocksPass string
 )
 
+// interceptMarker enables interception from the login autostart without
+// rewriting its command line. Removing the file disables it again.
+const interceptMarker = "intercept-tls"
+
 // cmdProxy runs the per-user split proxy and, on Windows, its tray.
 func cmdProxy(args []string) (err error) {
 	if runtime.GOOS != "windows" {
@@ -40,11 +44,36 @@ func cmdProxy(args []string) (err error) {
 	watchdog := fs.Bool("watchdog", false, "restart the proxy if it exits (used by the login autostart)")
 	startRelay := fs.Bool("start-relay", false, "start wstunnel for the Aegis SOCKS relay")
 	install := fs.Bool("install", false, "write the per-user autostart entry (Windows)")
+	intercept := fs.Bool("intercept", false, "intercept TLS to learn path-specific block pages (requires --install-ca)")
+	installCA := fs.Bool("install-ca", false, "install the local interception CA in the machine root store and exit")
 	debug := fs.Bool("debug", false, "trace commands and log to a file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	setupLogging(resolveDebug(*debug))
+	if *installCA {
+		interceptor, err := split.LoadOrCreateInterceptor(split.ProfileDir())
+		if err != nil {
+			return err
+		}
+		if err := interceptor.Install(); err != nil {
+			return err
+		}
+		// The marker lets the login autostart pick interception up without
+		// rewriting its command line.
+		if err := os.WriteFile(filepath.Join(split.ProfileDir(), interceptMarker), []byte("on\n"), 0644); err != nil {
+			return err
+		}
+		fmt.Printf("installed the egress interception CA (%s)\n", interceptor.Fingerprint())
+		fmt.Println("restart the browser so it picks up the new root certificate")
+		return nil
+	}
+	interceptEnabled := *intercept
+	if !interceptEnabled {
+		if _, err := os.Stat(filepath.Join(split.ProfileDir(), interceptMarker)); err == nil {
+			interceptEnabled = true
+		}
+	}
 	if *watchdog {
 		return runProxyWatchdog(*listen)
 	}
@@ -87,6 +116,17 @@ func cmdProxy(args []string) (err error) {
 	}
 	network, _ := currentNetwork(iface, gateway)
 	p := split.NewProxy(network, split.ProfileDir(), *listen, *relay, user, pass, appLogger())
+	if interceptEnabled {
+		interceptor, ierr := split.LoadOrCreateInterceptor(split.ProfileDir())
+		if ierr != nil {
+			appLogger().Printf("proxy: TLS interception disabled: %v", ierr)
+		} else if !interceptor.Trusted() {
+			appLogger().Printf("proxy: TLS interception CA is not trusted; run `egress proxy --install-ca` as administrator")
+		} else {
+			p.SetInterceptor(interceptor)
+			appLogger().Printf("proxy: TLS interception enabled for non-blocked hosts")
+		}
+	}
 	// The tunnel service query costs a process spawn, so do not repeat it per
 	// connection; five seconds is far below the time a tunnel stays down.
 	var tunnelChecked time.Time
