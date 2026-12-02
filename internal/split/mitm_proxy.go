@@ -290,18 +290,7 @@ func isHTMLResponse(contentType string) bool {
 // responseBlockSignature checks the body/title with the shared detector and the
 // redirect target, which can be the only place the appliance names itself.
 func responseBlockSignature(status int, title string, body []byte, location string) string {
-	if sig := blockPageSignature(status, title, string(body)); sig != "" {
-		return sig
-	}
-	if location != "" {
-		loc := strings.ToLower(location)
-		for _, sig := range blockPageURLs {
-			if strings.Contains(loc, sig.marker) {
-				return sig.name
-			}
-		}
-	}
-	return ""
+	return blockPageSignature(status, title, string(body), location)
 }
 
 func writeProxyError(w io.Writer, status int, message string) {
