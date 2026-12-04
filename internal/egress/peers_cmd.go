@@ -44,7 +44,10 @@ func cmdPeers(args []string) error {
 	} else {
 		return errors.New("this device has neither a relay credential nor a device identity, so the peer list cannot be authenticated")
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: &http.Transport{DialContext: core.ControlDialContext},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("fetch peers: %w", err)

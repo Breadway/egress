@@ -561,6 +561,10 @@ type Proxy struct {
 	// blockFn lets the supervisor add the host's routes before the retry, so
 	// a blocked host on Linux actually leaves through the tunnel.
 	blockFn func(host, evidence string)
+	// routed remembers hosts whose routes were already requested, so a request
+	// to a persisted blocked host still gets its route without a lookup per
+	// connection.
+	routed map[string]bool
 
 	probe     func(context.Context, string, ProbeOptions) ProbeResult
 	dial      func(context.Context, string, string) (net.Conn, error)
@@ -585,6 +589,7 @@ func NewProxy(network, dir, listen, relay, user, pass string, logger *log.Logger
 		pass:       pass,
 		network:    network,
 		log:        logger,
+		routed:     map[string]bool{},
 	}
 	p.dir = dir
 	p.path = ProfilePathIn(dir, network)
@@ -895,13 +900,20 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) decide(ctx context.Context, host string) DomainState {
 	host = core.NormalizeDomain(host)
 	if state, ok := p.overrides.Forced(host); ok {
+		if state == StateBlocked {
+			p.ensureBlockedRoute(host, string(EvidenceFeed))
+		}
 		return state
 	}
 	now := time.Now()
 	p.mu.Lock()
 	state := p.profile.State(host, now)
+	entry := p.profile.Entries[host]
 	p.mu.Unlock()
 	if state != StateUnknown {
+		if state == StateBlocked {
+			p.ensureBlockedRoute(host, string(entry.Evidence))
+		}
 		return state
 	}
 
@@ -918,6 +930,7 @@ func (p *Proxy) decide(ctx context.Context, host string) DomainState {
 	p.mu.Unlock()
 
 	if res.State == StateBlocked {
+		p.ensureBlockedRoute(host, string(res.Evidence))
 		return StateBlocked
 	}
 	return StateAllowed
