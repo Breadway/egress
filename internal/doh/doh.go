@@ -274,21 +274,23 @@ func (r *Resolver) refresh(ctx context.Context) error {
 	return nil
 }
 
-// mergeAddresses appends the seeded Aegis address to a bootstrap answer if it
-// is missing, so a filtered or stale gateway answer never removes the one
-// address known to host the listener.
+// mergeAddresses puts the seeded known address first, then the bootstrap
+// answer. The gateway can return an address the network now blocks, and the
+// seeded address is the one the operator knows is allowed, so it must be tried
+// before the stale answer rather than after it.
 func mergeAddresses(addrs []string, seed string) []string {
 	seen := make(map[string]bool, len(addrs)+1)
 	out := make([]string, 0, len(addrs)+1)
+	if seed != "" {
+		seen[seed] = true
+		out = append(out, seed)
+	}
 	for _, addr := range addrs {
 		if seen[addr] {
 			continue
 		}
 		seen[addr] = true
 		out = append(out, addr)
-	}
-	if !seen[seed] {
-		out = append(out, seed)
 	}
 	return out
 }

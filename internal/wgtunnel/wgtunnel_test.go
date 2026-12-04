@@ -66,15 +66,12 @@ func udpEcho(t *testing.T) (string, func()) {
 // the tunnel to reach the public resolver. The control relay must still find
 // the seeded Aegis address instead of failing forever.
 func TestResolveFallsBackToSeededControlAddress(t *testing.T) {
-	dead, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dead.Close()
-
 	logger := log.New(os.Stderr, "test: ", 0)
+	// Port 1 is not a DNS server, so the lookup must fail and take the fallback.
 	tun := NewWithOptions(Options{
-		DoH:            dead.LocalAddr().String(),
+		Host:           "dns.invalid",
+		Fallback:       core.AegisIPv4,
+		DoH:            "127.0.0.1:1",
 		ResolveTimeout: 100 * time.Millisecond,
 	}, logger)
 

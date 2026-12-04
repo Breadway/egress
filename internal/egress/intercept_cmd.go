@@ -73,6 +73,9 @@ func startLinuxIntercept(ctx context.Context, splitter *split.Controller, networ
 		return
 	}
 	proxy := split.NewProxy(network, split.ProfileDir(), interceptListen, "", "", "", appLogger())
+	// On Linux the blocked destination is carried by the WireGuard route, so a
+	// direct dial is the tunnel path once MarkBlocked has added the route.
+	proxy.SetTunnelUp(func() bool { return newPlatform().TunnelUp() })
 	proxy.SetInterceptor(interceptor)
 	proxy.SetBlockCallback(func(host, evidence string) {
 		splitter.MarkBlocked(host, evidence)
