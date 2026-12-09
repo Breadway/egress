@@ -364,6 +364,12 @@ func (t *Tunnel) resolve(ctx context.Context) (string, error) {
 	if ip := net.ParseIP(t.opts.Host); ip != nil {
 		return ip.String(), nil
 	}
+	// The public record for the relay host can point at an address the network
+	// blocks. The operator's known address is the reliable one for the control
+	// relay, and the TLS SNI still selects the right Caddy site.
+	if t.opts.Host == DefaultHost && t.opts.Fallback != "" {
+		return t.opts.Fallback, nil
+	}
 	r := &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {

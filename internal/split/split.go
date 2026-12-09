@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -49,6 +51,9 @@ type Controller struct {
 	// served maps a blocked domain to the exit Charon assigned it. It is the
 	// primary signal because anycast addresses can differ from Charon's.
 	served map[string]string
+	// hubRelayKey is the hub's DERP identity, cached from the feed so the
+	// fallback survives a control-plane outage.
+	hubRelayKey string
 	// resolve turns a host into the addresses to route. Tests inject it;
 	// production uses the client resolver.
 	resolve func(context.Context, string) ([]net.IP, error)
@@ -78,6 +83,10 @@ func NewController(network, iface string, routes *RouteManager, logger *log.Logg
 	c.reporter.SetRefreshFunc(c.refreshSites)
 	c.reporter.SetAssignFunc(c.SetAssignments)
 	c.reporter.SetServedFunc(c.SetServed)
+	c.reporter.SetHubKeyFunc(c.SetHubRelayKey)
+	if data, err := os.ReadFile(hubRelayKeyPath()); err == nil {
+		c.hubRelayKey = strings.TrimSpace(string(data))
+	}
 	go c.refreshProtocols()
 	return c
 }
@@ -209,6 +218,42 @@ func (c *Controller) SetServed(served map[string]string) {
 	c.mu.Lock()
 	c.served = served
 	c.mu.Unlock()
+}
+
+// hubRelayKeyPath is a variable so tests can point it at a temporary directory.
+var hubRelayKeyPath = func() string { return filepath.Join(ProfileDir(), "hub-relay-key") }
+
+// SetHubRelayKey records the hub's DERP identity and caches it. The fallback
+// has to work exactly when the control plane cannot be reached, so the value
+// must outlive the feed.
+func (c *Controller) SetHubRelayKey(key string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	changed := c.hubRelayKey != key
+	c.hubRelayKey = key
+	c.mu.Unlock()
+	if !changed {
+		return
+	}
+	path := hubRelayKeyPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(key+"\n"), 0600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+// HubRelayKey is the hub's DERP identity, or empty when never learned.
+func (c *Controller) HubRelayKey() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hubRelayKey
 }
 
 // PrefixExits groups routed prefixes by the exit Charon assigned. A learned

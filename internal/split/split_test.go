@@ -1222,6 +1222,33 @@ func TestForcedAllowOverrideDoesNotRoute(t *testing.T) {
 	}
 }
 
+// The hub relay key must survive a control-plane outage, so it is cached to
+// disk when the feed provides it.
+func TestHubRelayKeyCached(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub-relay-key")
+	old := hubRelayKeyPath
+	hubRelayKeyPath = func() string { return path }
+	defer func() { hubRelayKeyPath = old }()
+
+	c := &Controller{}
+	c.SetHubRelayKey("hub-key-value")
+	if got := c.HubRelayKey(); got != "hub-key-value" {
+		t.Fatalf("HubRelayKey = %q", got)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(data)) != "hub-key-value" {
+		t.Fatalf("cached key = %q", data)
+	}
+	// An empty key never erases the cache.
+	c.SetHubRelayKey("")
+	if got := c.HubRelayKey(); got != "hub-key-value" {
+		t.Fatalf("HubRelayKey after empty = %q", got)
+	}
+}
+
 func TestPrefixExitsUsesServedAndAssignments(t *testing.T) {
 	c := &Controller{
 		blockedIPs: map[string][]string{

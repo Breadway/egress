@@ -35,7 +35,32 @@ func (p *Proxy) interceptorFor() *Interceptor {
 func (p *Proxy) SetBlockCallback(fn func(host, evidence string)) {
 	p.mu.Lock()
 	p.blockFn = fn
+	p.routed = map[string]bool{}
 	p.mu.Unlock()
+}
+
+// ensureBlockedRoute asks the supervisor to add a host's routes once. The
+// proxy can learn a block from a probe as well as from an intercepted page, and
+// both need the route before the next dial.
+func (p *Proxy) ensureBlockedRoute(host, evidence string) {
+	host = core.NormalizeDomain(host)
+	if host == "" {
+		return
+	}
+	p.mu.Lock()
+	if p.routed == nil {
+		p.routed = map[string]bool{}
+	}
+	if p.routed[host] {
+		p.mu.Unlock()
+		return
+	}
+	p.routed[host] = true
+	fn := p.blockFn
+	p.mu.Unlock()
+	if fn != nil {
+		fn(host, evidence)
+	}
 }
 
 // serveMITM terminates TLS for one CONNECT, reads the real request, and watches
@@ -287,11 +312,8 @@ func (p *Proxy) markBlocked(host, evidence string) {
 	if err := p.profile.Save(p.path); err != nil {
 		p.log.Printf("proxy: save profile after block: %v", err)
 	}
-	fn := p.blockFn
 	p.mu.Unlock()
-	if fn != nil {
-		fn(host, evidence)
-	}
+	p.ensureBlockedRoute(host, evidence)
 }
 
 func isHTMLResponse(contentType string) bool {
