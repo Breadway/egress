@@ -1287,3 +1287,41 @@ func containsString(list []string, want string) bool {
 	}
 	return false
 }
+
+// The control plane's answer is cached in the profile, so an outage keeps the
+// last routing instead of losing it.
+func TestControlStateCachedInProfile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile.json")
+	c := &Controller{profile: NewProfile("n"), path: path}
+	c.SetAssignments(map[string]string{"146.75.92.0/24": "hestia"})
+	c.SetServed(map[string]string{"i.imgur.com": "hestia"})
+
+	p, err := LoadProfile(path, "n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Assignments["146.75.92.0/24"] != "hestia" || p.Served["i.imgur.com"] != "hestia" {
+		t.Fatalf("cached state = %v %v", p.Assignments, p.Served)
+	}
+}
+
+// Without a relay credential the SOCKS fallback must be skipped, not attempted
+// and logged as a failure on every connection.
+func TestTryExitSkipsRelayWithoutCredentials(t *testing.T) {
+	p := NewProxy("n", t.TempDir(), "127.0.0.1:0", "127.0.0.1:1080", "", "", log.New(io.Discard, "", 0))
+	dialed := 0
+	p.socksDial = func(context.Context, string, string, string, string) (net.Conn, error) {
+		dialed++
+		return nil, errors.New("must not be called")
+	}
+	p.dial = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("direct down")
+	}
+	p.tunnelUp = func() bool { return false }
+	if conn := p.tryExit(context.Background(), "example.com:443"); conn != nil {
+		t.Fatal("no exit should be available")
+	}
+	if dialed != 0 {
+		t.Fatalf("socksDial called %d times without credentials", dialed)
+	}
+}

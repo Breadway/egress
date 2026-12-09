@@ -726,6 +726,12 @@ type Profile struct {
 	// tcp, icmp, dns. Shared between devices so a joining client can start
 	// in the right mode instead of rediscovering a UDP block.
 	Protocols map[string]string `json:"protocols,omitempty"`
+	// The control plane's last answer is cached here so an outage degrades to
+	// stale routing rather than no routing: prefix assignments, the domain to
+	// exit map, and the exit list.
+	Assignments map[string]string `json:"assignments,omitempty"`
+	Served      map[string]string `json:"served,omitempty"`
+	Exits       []DirectExit      `json:"exits,omitempty"`
 }
 
 func NewProfile(network string) *Profile {

@@ -561,6 +561,9 @@ type Proxy struct {
 	// blockFn lets the supervisor add the host's routes before the retry, so
 	// a blocked host on Linux actually leaves through the tunnel.
 	blockFn func(host, evidence string)
+	// warnedNoCreds keeps a credential-less install from logging the same
+	// skipped relay on every connection.
+	warnedNoCreds bool
 	// routed remembers hosts whose routes were already requested, so a request
 	// to a persisted blocked host still gets its route without a lookup per
 	// connection.
@@ -772,20 +775,10 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	transport := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if mode == StateBlocked && p.tunnelReady() {
-				// The tunnel holds a route for this destination, so a direct
-				// dial is the encrypted path.
-				if conn, err := p.dial(ctx, network, addr); err == nil {
-					p.relayed.Add(1)
-					return conn, nil
-				}
-				p.log.Printf("proxy: tunnel dial failed for %s; falling back to the relay", addr)
-			}
 			if mode == StateBlocked {
-				if conn, err := p.socksDial(ctx, p.relayAddr, p.user, p.pass, addr); err == nil {
+				if conn := p.tryExit(ctx, addr); conn != nil {
 					return conn, nil
 				}
-				p.log.Printf("proxy: relay failed for %s; trying direct", addr)
 			}
 			return p.dial(ctx, network, addr)
 		},
@@ -835,32 +828,21 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var upstream net.Conn
-	if mode == StateBlocked && p.tunnelReady() {
-		// Routed into the tunnel: dial directly and let WireGuard carry it.
+	if mode == StateBlocked {
+		upstream = p.tryExit(ctx, r.Host)
+	}
+	if upstream == nil {
+		// The block did not hold, or the host is allowed. A dead relay must
+		// not take a working site down.
 		upstream, err = p.dial(ctx, "tcp", r.Host)
 		if err == nil {
-			p.relayed.Add(1)
-		} else {
-			p.log.Printf("proxy: tunnel dial failed for %s (%v); falling back to the relay", r.Host, err)
-		}
-	}
-	if upstream == nil && mode == StateBlocked {
-		upstream, err = p.socksDial(ctx, p.relayAddr, p.user, p.pass, r.Host)
-		if err != nil {
-			// A dead relay must not take a working site down. Try the direct
-			// path and remember that the block did not hold this time.
-			p.log.Printf("proxy: relay failed for %s (%v); trying direct", r.Host, err)
-			upstream, err = p.dial(ctx, "tcp", r.Host)
-			if err == nil {
-				p.direct.Add(1)
+			p.direct.Add(1)
+			if mode == StateBlocked {
 				p.noteRelayFallback(r.Host)
 			}
-		} else {
-			p.relayed.Add(1)
 		}
 	} else {
-		upstream, err = p.dial(ctx, "tcp", r.Host)
-		p.direct.Add(1)
+		err = nil
 	}
 	if err != nil {
 		log.Printf("proxy: %s (%s): %v", r.Host, mode, err)

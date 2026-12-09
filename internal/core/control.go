@@ -25,12 +25,14 @@ func ControlDialContext(ctx context.Context, network, addr string) (net.Conn, er
 		if conn, derr := tunnel.DialContext(ctx, network, net.JoinHostPort(AegisTunnelIP, "443")); derr == nil {
 			return conn, nil
 		}
-		// The public resolver can still return the old Aegis address. Dial the
-		// known Charon address instead; the URL's host is still the TLS server
-		// name, so the right Caddy site and certificate are selected.
-		known := &net.Dialer{Timeout: 10 * time.Second}
-		if conn, derr := known.DialContext(ctx, network, net.JoinHostPort(AegisIPv4, "443")); derr == nil {
-			return conn, nil
+		// The public resolver can still return a blocked address. Dial each
+		// known address instead; the URL's host is still the TLS server name,
+		// so the right Caddy site and certificate are selected.
+		known := &net.Dialer{Timeout: 5 * time.Second}
+		for _, ip := range KnownAddrs {
+			if conn, derr := known.DialContext(ctx, network, net.JoinHostPort(ip, "443")); derr == nil {
+				return conn, nil
+			}
 		}
 	}
 	direct := &net.Dialer{Timeout: 10 * time.Second}
