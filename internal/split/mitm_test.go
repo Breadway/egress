@@ -152,6 +152,10 @@ func TestForwardMITMRetriesBlockPage(t *testing.T) {
 		return net.Dial("tcp", listener.Addr().String())
 	}
 	p.SetInterceptor(ca)
+	var blockedHost, blockedEvidence string
+	p.SetBlockCallback(func(host, evidence string) {
+		blockedHost, blockedEvidence = host, evidence
+	})
 
 	req := &http.Request{
 		Method:     http.MethodGet,
@@ -189,5 +193,8 @@ func TestForwardMITMRetriesBlockPage(t *testing.T) {
 	p.mu.Unlock()
 	if entry.State != StateBlocked {
 		t.Fatalf("example.com state = %q, want blocked", entry.State)
+	}
+	if blockedHost != "example.com" || blockedEvidence == "" {
+		t.Fatalf("block callback = %q %q, want the host and evidence", blockedHost, blockedEvidence)
 	}
 }

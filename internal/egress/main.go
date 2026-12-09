@@ -146,6 +146,8 @@ func realMain() error {
 		return cmdPortal(args)
 	case "proxy":
 		return cmdProxy(args)
+	case "intercept":
+		return cmdIntercept(args)
 	case "update":
 		return cmdUpdate(args)
 	case "update-sign":
@@ -204,6 +206,7 @@ Commands:
   gui          open the desktop app (--tray starts hidden in the tray)
   tray         run the notification icon (Windows)
   proxy        run the per-user split proxy and PAC (Windows split mode)
+  intercept    install or inspect the local TLS interception CA (Linux)
   update       check for or apply a signed update over the tunnel
   update-sign  sign a release manifest (publisher side)
   update-keygen make an Ed25519 update signing key
@@ -804,6 +807,9 @@ func cmdSupervise(args []string) error {
 	if direct != nil {
 		go direct.Run(ctx)
 		go newPeerExitPoller(direct, appLogger()).Run(ctx)
+	}
+	if splitter != nil && interceptMarkerEnabled() {
+		startLinuxIntercept(ctx, splitter, network)
 	}
 	// A split install has no direct tunnel of its own but does own wg0ws, which
 	// is where its peers live; the same condition the splitter uses applies.

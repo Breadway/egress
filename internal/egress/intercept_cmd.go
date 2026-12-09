@@ -1,0 +1,86 @@
+package egress
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+
+	"egress/internal/split"
+)
+
+// interceptListen is the loopback proxy the browser points at when TLS
+// interception is enabled on Linux. The Windows proxy uses its own port.
+const interceptListen = "127.0.0.1:1081"
+
+// cmdIntercept installs or inspects the local interception CA. On Linux the
+// supervisor starts the proxy itself when the marker is present; on Windows the
+// per-user proxy reads the same marker.
+func cmdIntercept(args []string) error {
+	fs := newFlagSet("intercept")
+	installCA := fs.Bool("install-ca", false, "install the local interception CA and enable the local proxy")
+	status := fs.Bool("status", false, "report the CA fingerprint, trust and marker")
+	debug := fs.Bool("debug", false, "trace")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	setupLogging(resolveDebug(*debug))
+	if !*installCA && !*status {
+		return errors.New("usage: egress intercept --install-ca | --status")
+	}
+	interceptor, err := split.LoadOrCreateInterceptor(split.ProfileDir())
+	if err != nil {
+		return err
+	}
+	if *installCA {
+		if err := interceptor.Install(); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(split.ProfileDir(), interceptMarker), []byte("on\n"), 0644); err != nil {
+			return err
+		}
+		fmt.Printf("installed interception CA %s\n", interceptor.Fingerprint())
+		fmt.Printf("restart the egress service, then point the browser proxy at %s\n", interceptListen)
+		return nil
+	}
+	_, markerErr := os.Stat(filepath.Join(split.ProfileDir(), interceptMarker))
+	fmt.Printf("CA fingerprint: %s\ntrusted: %v\nenabled: %v\nproxy: %s\n",
+		interceptor.Fingerprint(), interceptor.Trusted(), markerErr == nil, interceptListen)
+	return nil
+}
+
+func interceptMarkerEnabled() bool {
+	_, err := os.Stat(filepath.Join(split.ProfileDir(), interceptMarker))
+	return err == nil
+}
+
+// startLinuxIntercept runs the local CONNECT proxy inside the supervisor so a
+// path or category block can be seen. A detected block calls MarkBlocked on the
+// controller, which adds the host routes before the retry.
+func startLinuxIntercept(ctx context.Context, splitter *split.Controller, network string) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	interceptor, err := split.LoadOrCreateInterceptor(split.ProfileDir())
+	if err != nil {
+		appLogger().Printf("intercept: unavailable: %v", err)
+		return
+	}
+	if !interceptor.Trusted() {
+		appLogger().Printf("intercept: CA is not trusted; run `egress intercept --install-ca` as root")
+		return
+	}
+	proxy := split.NewProxy(network, split.ProfileDir(), interceptListen, "", "", "", appLogger())
+	proxy.SetInterceptor(interceptor)
+	proxy.SetBlockCallback(func(host, evidence string) {
+		splitter.MarkBlocked(host, evidence)
+	})
+	go func() {
+		if err := proxy.Serve(ctx); err != nil && ctx.Err() == nil {
+			appLogger().Printf("intercept: %v", err)
+		}
+	}()
+	appLogger().Printf("intercept: proxy on %s, PAC http://%s/proxy.pac", interceptListen, interceptListen)
+}
