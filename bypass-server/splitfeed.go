@@ -439,6 +439,20 @@ func mergeDomainObservation(entry feedEntry, state, evidence string, final bool,
 	return entry
 }
 
+// hubRelayKey reads the DERP identity the hub bridge published. It is public
+// routing information, not a secret. An absent file means no DERP fallback is
+// configured yet, and the client keeps its cached value.
+func hubRelayKey() string {
+	if key := strings.TrimSpace(os.Getenv("EGRESS_HUB_RELAY_KEY")); key != "" {
+		return key
+	}
+	data, err := os.ReadFile("/var/lib/bypass/hub-relay-key")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
 // apiSeed returns the merged table for one network, including the protocol
 // picture and the domains this device should re-check or verify.
 func (s *server) apiSeed(w http.ResponseWriter, r *http.Request) {
@@ -504,8 +518,15 @@ func (s *server) apiSeed(w http.ResponseWriter, r *http.Request) {
 		Exits       []seedExit        `json:"exits,omitempty"`
 		Assignments map[string]string `json:"assignments,omitempty"`
 		Served      map[string]string `json:"served,omitempty"`
-		Refresh     []seedDomain      `json:"refresh,omitempty"`
+		// HubRelayKey is the hub's DERP identity. A client that cannot reach
+		// the hub's public address can still carry WireGuard to it through
+		// the relay both ends already use.
+		HubRelayKey string       `json:"hub_relay_key,omitempty"`
+		Refresh     []seedDomain `json:"refresh,omitempty"`
 	}{Version: splitFeedVersion, NetworkID: id}
+	if key := hubRelayKey(); key != "" {
+		out.HubRelayKey = key
+	}
 
 	if reg, rerr := loadExitRegistry(exitRegistryPath()); rerr == nil {
 		for _, e := range reg.Exits {

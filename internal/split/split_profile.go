@@ -85,6 +85,9 @@ type feedResponse struct {
 	// with the addresses it resolved itself, so anycast addresses that differ
 	// from Charon's prefixes still follow the right exit.
 	Served map[string]string `json:"served,omitempty"`
+	// HubRelayKey is the hub's DERP identity, used when its public address is
+	// unreachable.
+	HubRelayKey string `json:"hub_relay_key,omitempty"`
 	// Refresh lists due sites this client has been leased to re-verify.
 	Refresh []feedDomain `json:"refresh,omitempty"`
 }
@@ -139,6 +142,7 @@ type splitReporter struct {
 	exitsFunc  func([]DirectExit)
 	assignFunc func(map[string]string)
 	servedFunc func(map[string]string)
+	hubKeyFunc func(string)
 }
 
 func newSplitReporter(network, dir string, logger *log.Logger) *splitReporter {
@@ -381,8 +385,27 @@ func (r *splitReporter) fetchFeed(ctx context.Context) error {
 	r.mergeExits(feed.Exits)
 	r.mergeAssignments(feed.Assignments)
 	r.mergeServed(feed.Served)
+	r.mergeHubKey(feed.HubRelayKey)
 	r.refreshDue(feed.Refresh)
 	return nil
+}
+
+// mergeHubKey hands the hub's DERP identity to the controller, which caches it
+// so the fallback still works when the control plane is unreachable.
+func (r *splitReporter) mergeHubKey(key string) {
+	r.mu.Lock()
+	cb := r.hubKeyFunc
+	r.mu.Unlock()
+	if cb != nil && key != "" {
+		cb(key)
+	}
+}
+
+// SetHubKeyFunc receives the hub relay key with the feed.
+func (r *splitReporter) SetHubKeyFunc(fn func(string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hubKeyFunc = fn
 }
 
 // mergeAssignments hands Charon's prefix-to-exit map to the controller.

@@ -789,6 +789,26 @@ func cmdSupervise(args []string) error {
 	}
 
 	sup := supervisor.New(plat, resolver, wst, appLogger(), !*noTunnel, !*noFallback)
+	// The last fallback is the hub over DERP. The relay list and the hub's
+	// relay key come from the control plane, and DNS and the control plane
+	// then ride the same WireGuard link, so one path restores everything.
+	if relay != nil && splitter != nil {
+		sup.SetHubDERP(func() (string, func(), error) {
+			key := splitter.HubRelayKey()
+			if key == "" {
+				return "", nil, errors.New("no hub relay key learned yet")
+			}
+			remote, err := decodeKey(key)
+			if err != nil {
+				return "", nil, fmt.Errorf("hub relay key: %w", err)
+			}
+			link, err := relay.Attach(remote)
+			if err != nil {
+				return "", nil, err
+			}
+			return link.LocalAddr(), func() { link.Close() }, nil
+		})
+	}
 	sup.Iface, sup.Gateway = iface, gateway
 	sup.NetworkID = func(iface, gateway string) (string, []string) {
 		id, rec := currentNetwork(iface, gateway)
