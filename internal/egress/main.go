@@ -130,6 +130,8 @@ func realMain() error {
 		return cmdPeerExit(args)
 	case "exit":
 		return cmdExit(args)
+	case "hub":
+		return cmdHub(args)
 	case "gui":
 		return cmdGUI(args)
 	case "tray":
