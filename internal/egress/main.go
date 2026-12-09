@@ -132,6 +132,8 @@ func realMain() error {
 		return cmdExit(args)
 	case "hub":
 		return cmdHub(args)
+	case "relay-nat":
+		return cmdRelayNAT(args)
 	case "gui":
 		return cmdGUI(args)
 	case "tray":
@@ -209,6 +211,9 @@ Commands:
   tray         run the notification icon (Windows)
   proxy        run the per-user split proxy and PAC (Windows split mode)
   intercept    install or inspect the local TLS interception CA (Linux)
+  exit         serve a peer exit over DERP or a public listener
+  hub          run the hub side of the DERP fallback (hub serve --derp)
+  relay-nat    render the hub relay DNAT rules from the exit assignments
   update       check for or apply a signed update over the tunnel
   update-sign  sign a release manifest (publisher side)
   update-keygen make an Ed25519 update signing key
