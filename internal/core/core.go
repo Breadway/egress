@@ -5,6 +5,12 @@ package core
 
 import "time"
 
+// KnownAddrs are the public addresses that serve the DoH, relay and control
+// hosts, most useful first. A restrictive network can block one address and
+// allow another, so every client tries them in order instead of trusting a
+// single seed or a possibly stale DNS answer.
+var KnownAddrs = []string{AegisIPv4, "152.69.174.7"}
+
 const (
 	DoHURL  = "https://dns.breadway.dev/dns-query"
 	DoHHost = "dns.breadway.dev"

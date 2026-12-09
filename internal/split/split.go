@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -74,6 +75,15 @@ func NewController(network, iface string, routes *RouteManager, logger *log.Logg
 	c.overrides = LoadOverrides(ProfileDir())
 	c.shareReports.Store(true)
 	c.load(network)
+	// Start from the control plane's last answer so routing survives an
+	// outage until the feed refreshes it.
+	c.mu.Lock()
+	if c.profile != nil {
+		c.assignments = c.profile.Assignments
+		c.served = c.profile.Served
+		c.exits = append([]DirectExit(nil), c.profile.Exits...)
+	}
+	c.mu.Unlock()
 	// Clear routes left by a previous process. The supervisor calls SetNetwork
 	// right after this with the same network, which returns early, so startup
 	// is the only chance to remove kernel routes nobody tracks yet.
@@ -108,6 +118,10 @@ func (c *Controller) SetExitsHandler(fn func([]DirectExit)) {
 	c.reporter.SetExitsFunc(func(list []DirectExit) {
 		c.mu.Lock()
 		c.exits = append([]DirectExit(nil), list...)
+		if c.profile != nil && !slices.Equal(c.profile.Exits, list) {
+			c.profile.Exits = append([]DirectExit(nil), list...)
+			c.saveLocked()
+		}
 		c.mu.Unlock()
 		if fn != nil {
 			fn(list)
@@ -205,18 +219,28 @@ func (c *Controller) HandleAnswer(domain string, ips []net.IP, ttl time.Duration
 }
 
 // SetAssignments records Charon's prefix-to-exit map. The client keeps learning
-// blocks as usual; the map only decides where each learned block leaves.
+// blocks as usual; the map only decides where each learned block leaves. It is
+// cached in the profile so an outage keeps the last routing.
 func (c *Controller) SetAssignments(assignments map[string]string) {
 	c.mu.Lock()
 	c.assignments = assignments
+	if c.profile != nil {
+		c.profile.Assignments = assignments
+		c.saveLocked()
+	}
 	c.mu.Unlock()
 }
 
 // SetServed records Charon's domain-to-exit map. It is the primary signal
-// because the client resolves its own anycast addresses.
+// because the client resolves its own anycast addresses. It is cached in the
+// profile for the same reason as the assignments.
 func (c *Controller) SetServed(served map[string]string) {
 	c.mu.Lock()
 	c.served = served
+	if c.profile != nil {
+		c.profile.Served = served
+		c.saveLocked()
+	}
 	c.mu.Unlock()
 }
 

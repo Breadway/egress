@@ -281,14 +281,17 @@ func (p *Proxy) retryMITM(ctx context.Context, req *http.Request, host, target s
 // the tunnel when it is up, then the SOCKS relay, then direct.
 func (p *Proxy) dialForMode(ctx context.Context, mode DomainState, target string) (net.Conn, error) {
 	if mode == StateBlocked {
-		if p.tunnelReady() {
-			if conn, err := p.dial(ctx, "tcp", target); err == nil {
-				p.relayed.Add(1)
-				return conn, nil
-			}
+		if conn := p.tryExit(ctx, target); conn != nil {
+			return conn, nil
 		}
-		if conn, err := p.socksDial(ctx, p.relayAddr, p.user, p.pass, target); err == nil {
-			p.relayed.Add(1)
+		// A just-blocked host can race the route and peer update. Retry once
+		// after a short pause instead of failing the first request.
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if conn := p.tryExit(ctx, target); conn != nil {
 			return conn, nil
 		}
 	}
@@ -297,6 +300,39 @@ func (p *Proxy) dialForMode(ctx context.Context, mode DomainState, target string
 		p.direct.Add(1)
 	}
 	return conn, err
+}
+
+// tryExit opens a blocked destination through the tunnel, then the SOCKS
+// relay. The relay needs a device credential; without one it is skipped
+// rather than attempted and logged as a failure.
+func (p *Proxy) tryExit(ctx context.Context, target string) net.Conn {
+	if p.tunnelReady() {
+		if conn, err := p.dial(ctx, "tcp", target); err == nil {
+			p.relayed.Add(1)
+			return conn
+		}
+	}
+	if !p.relayReady() {
+		p.noteNoRelayCreds()
+		return nil
+	}
+	if conn, err := p.socksDial(ctx, p.relayAddr, p.user, p.pass, target); err == nil {
+		p.relayed.Add(1)
+		return conn
+	}
+	return nil
+}
+
+func (p *Proxy) relayReady() bool { return p.user != "" && p.pass != "" }
+
+func (p *Proxy) noteNoRelayCreds() {
+	p.mu.Lock()
+	warned := p.warnedNoCreds
+	p.warnedNoCreds = true
+	p.mu.Unlock()
+	if !warned {
+		p.log.Printf("proxy: no relay credential; the SOCKS fallback is skipped")
+	}
 }
 
 // markBlocked records the host so the next request goes through the exit. The
