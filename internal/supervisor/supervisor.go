@@ -9,6 +9,7 @@ import (
 	"egress/internal/platform"
 	"egress/internal/split"
 	"egress/internal/winlog"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -22,6 +23,10 @@ type pathState int
 const (
 	pathUDP pathState = iota
 	pathWebSocket
+	// pathDERP carries WireGuard to the hub through the relay both ends
+	// already use, for a network that blocks the hub's public address and
+	// the WebSocket relay alike.
+	pathDERP
 )
 
 // Supervisor keeps the DoH resolver running and moves the WireGuard exit
@@ -83,6 +88,14 @@ type Supervisor struct {
 	// split, when set, learns blocked domains from DNS and routes only those
 	// destinations into the tunnel.
 	Split *split.Controller
+
+	// hubDERP attaches a relay link to the hub and returns the local UDP
+	// address WireGuard should use plus a function that closes it. The
+	// supervisor owns when the link is entered and left.
+	hubDERP func() (string, func(), error)
+	// derpAddr and derpStop are the live link, nil when not on that path.
+	derpAddr string
+	derpStop func()
 
 	// Tunneler restores. Security software can quarantine wstunnel.exe, and
 	// this loop re-extracts the embedded copy on every tick. Unbounded, that
@@ -411,7 +424,15 @@ func (s *Supervisor) loop(ctx context.Context) error {
 			}
 			if err := s.enterWebSocket(ctx); err != nil {
 				s.log.Printf("fallback failed: %v", err)
-				failures = 0
+				if derr := s.enterHubDERP(); derr != nil {
+					s.log.Printf("hub derp unavailable: %v", derr)
+					failures = 0
+					continue
+				}
+				state = pathDERP
+				s.setPath("derp")
+				lastTrial = time.Now()
+				s.log.Printf("udp and websocket are blocked, carrying the hub over derp")
 				continue
 			}
 			state = pathWebSocket
@@ -431,8 +452,20 @@ func (s *Supervisor) loop(ctx context.Context) error {
 			}
 			s.probeRelay()
 			if s.relayFailures >= core.RelayFailThreshold {
-				s.log.Printf("relay path failed %d probes in a row; restarting wstunnel and retrying udp early",
-					s.relayFailures)
+				// The WebSocket relay is not carrying the hub. Try the relay
+				// both ends already use before restarting wstunnel.
+				s.log.Printf("relay path failed %d probes in a row; trying the hub over derp", s.relayFailures)
+				if derr := s.enterHubDERP(); derr == nil {
+					state = pathDERP
+					s.setPath("derp")
+					s.relayFailures = 0
+					failures = 0
+					lastTrial = time.Now()
+					s.log.Printf("carrying the hub over derp")
+					continue
+				} else {
+					s.log.Printf("hub derp unavailable (%v); restarting wstunnel", derr)
+				}
 				s.wst.Stop()
 				if err := s.wst.Ensure(ctx); err != nil {
 					s.log.Printf("wstunnel restart failed: %v", err)
@@ -447,6 +480,50 @@ func (s *Supervisor) loop(ctx context.Context) error {
 					s.setPath("direct")
 					failures = 0
 					s.log.Printf("udp path is back")
+				}
+			}
+
+		case pathDERP:
+			if s.Paused() {
+				continue
+			}
+			if s.derpStop == nil {
+				if err := s.enterHubDERP(); err != nil {
+					s.log.Printf("hub derp failed: %v; returning to the websocket relay", err)
+					state = pathWebSocket
+					continue
+				}
+			}
+			if err := s.plat.EnsureEndpoint(s.derpAddr); err != nil {
+				s.log.Printf("could not keep the hub derp endpoint: %v", err)
+			}
+			if s.probe(8 * time.Second) {
+				failures = 0
+				continue
+			}
+			failures++
+			s.log.Printf("probe %s failed on the hub derp path (%d in a row)", core.AegisTunnelIP, failures)
+			if failures >= 2 {
+				// Re-attach on the next tick: the link may be stale even
+				// though the relay connection looks alive.
+				s.leaveHubDERP("re-attaching")
+				continue
+			}
+			if time.Since(lastTrial) >= core.TrialInterval {
+				lastTrial = time.Now()
+				if s.trialUDPAt(ctx, s.derpAddr) {
+					s.leaveHubDERP("udp is back")
+					state = pathUDP
+					s.setPath("direct")
+					failures = 0
+					s.log.Printf("udp path is back")
+				} else if err := s.enterWebSocket(ctx); err == nil {
+					s.leaveHubDERP("retrying the websocket relay")
+					state = pathWebSocket
+					s.setPath("cloud")
+					failures = 0
+				} else {
+					s.log.Printf("relay retry failed: %v", err)
 				}
 			}
 		}
@@ -653,9 +730,49 @@ func (s *Supervisor) enterWebSocket(ctx context.Context) error {
 	return s.plat.EnsureEndpoint(s.tcfg.RelayEndpoint())
 }
 
+// SetHubDERP supplies the relay link to the hub. It is optional: without it
+// the supervisor keeps the direct and WebSocket paths only.
+func (s *Supervisor) SetHubDERP(fn func() (string, func(), error)) { s.hubDERP = fn }
+
+// enterHubDERP attaches the hub link and points WireGuard at it.
+func (s *Supervisor) enterHubDERP() error {
+	if s.hubDERP == nil {
+		return errors.New("no hub relay identity")
+	}
+	addr, stop, err := s.hubDERP()
+	if err != nil {
+		return err
+	}
+	if err := s.plat.EnsureEndpoint(addr); err != nil {
+		stop()
+		return err
+	}
+	s.derpAddr, s.derpStop = addr, stop
+	return nil
+}
+
+// leaveHubDERP closes the link after the endpoint has moved elsewhere.
+func (s *Supervisor) leaveHubDERP(reason string) {
+	if s.derpStop != nil {
+		s.derpStop()
+	}
+	s.derpStop = nil
+	s.derpAddr = ""
+	if reason != "" {
+		s.log.Printf("hub derp: %s", reason)
+	}
+}
+
 // trialUDP briefly moves the endpoint back to the direct address. If the probe
 // answers, the fallback stops; otherwise the relay endpoint is restored.
 func (s *Supervisor) trialUDP(ctx context.Context) bool {
+	return s.trialUDPAt(ctx, s.tcfg.RelayEndpoint())
+}
+
+// trialUDPAt is trialUDP with an explicit endpoint to restore when the trial
+// fails, so a trial from the hub DERP path does not leave WireGuard pointed at
+// the WebSocket relay.
+func (s *Supervisor) trialUDPAt(ctx context.Context, restore string) bool {
 	if err := s.plat.EnsureEndpoint(s.tcfg.DirectEndpoint()); err != nil {
 		s.log.Printf("udp trial failed to switch: %v", err)
 		return false
@@ -664,8 +781,8 @@ func (s *Supervisor) trialUDP(ctx context.Context) bool {
 		s.wst.Stop()
 		return true
 	}
-	if err := s.plat.EnsureEndpoint(s.tcfg.RelayEndpoint()); err != nil {
-		s.log.Printf("could not return to the relay: %v", err)
+	if err := s.plat.EnsureEndpoint(restore); err != nil {
+		s.log.Printf("could not restore the endpoint: %v", err)
 	}
 	return false
 }

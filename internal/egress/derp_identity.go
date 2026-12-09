@@ -24,8 +24,14 @@ func derpKeyPath() string {
 // loadOrCreateDerpKey returns the device's relay private key, persisting a new
 // one on first use. The scalar is clamped the way Curve25519 expects.
 func loadOrCreateDerpKey() ([32]byte, string, error) {
+	return loadOrCreateKeyAt(derpKeyPath())
+}
+
+// loadOrCreateKeyAt is loadOrCreateDerpKey for a chosen file. The hub bridge
+// keeps its identity separate from any device's relay key.
+func loadOrCreateKeyAt(path string) ([32]byte, string, error) {
 	var priv [32]byte
-	data, err := os.ReadFile(derpKeyPath())
+	data, err := os.ReadFile(path)
 	if err == nil {
 		text := strings.TrimSpace(string(data))
 		raw, derr := base64.StdEncoding.DecodeString(text)
@@ -41,10 +47,10 @@ func loadOrCreateDerpKey() ([32]byte, string, error) {
 	priv[31] &= 127
 	priv[31] |= 64
 	text := base64.StdEncoding.EncodeToString(priv[:])
-	if err := os.MkdirAll(filepath.Dir(derpKeyPath()), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return priv, "", err
 	}
-	if err := os.WriteFile(derpKeyPath(), []byte(text+"\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(text+"\n"), 0600); err != nil {
 		return priv, "", err
 	}
 	return priv, text, nil

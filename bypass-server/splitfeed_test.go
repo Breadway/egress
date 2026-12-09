@@ -180,6 +180,26 @@ func TestClaimRefreshLeasesAndExpires(t *testing.T) {
 	}
 }
 
+func TestSeedPublishesHubRelayKey(t *testing.T) {
+	t.Setenv("EGRESS_HUB_RELAY_KEY", "hub-key-value")
+	s := &server{state: t.TempDir()}
+	req := httptest.NewRequest(http.MethodGet, "/api/seed?n="+networkID("test-net"), nil)
+	rec := httptest.NewRecorder()
+	s.apiSeed(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seed status %d: %s", rec.Code, rec.Body)
+	}
+	var body struct {
+		HubRelayKey string `json:"hub_relay_key"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.HubRelayKey != "hub-key-value" {
+		t.Fatalf("hub_relay_key = %q", body.HubRelayKey)
+	}
+}
+
 func TestSeedPublishesDerpExit(t *testing.T) {
 	dir := t.TempDir()
 	regPath := filepath.Join(dir, "exits.json")
