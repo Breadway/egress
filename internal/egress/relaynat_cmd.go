@@ -24,7 +24,9 @@ func cmdRelayNAT(args []string) error {
 	fakeIP := fs.String("fake-ip", "10.88.0.254", "resolver address for intercepted names")
 	port := fs.Int("port", 7106, "exit relay port")
 	debug := fs.Bool("debug", false, "trace")
-	if err := fs.Parse(args); err != nil {
+	// "render" is the subcommand, not a flag: parsing the whole argument list
+	// would stop at it and silently ignore every flag after it.
+	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	setupLogging(resolveDebug(*debug))
