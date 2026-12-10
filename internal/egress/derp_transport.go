@@ -505,27 +505,17 @@ func fetchDERPRelays(ctx context.Context, want string) ([]derp.Relay, error) {
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, err
 	}
-	codes := make([]string, 0, len(m.Regions))
-	for id := range m.Regions {
-		codes = append(codes, id)
+	regions := make([]derpRegion, 0, len(m.Regions))
+	for mapID, region := range m.Regions {
+		regions = append(regions, derpRegion{
+			MapID: mapID, ID: region.RegionID, Code: region.RegionCode, Name: region.RegionName,
+		})
 	}
-	sort.Slice(codes, func(i, j int) bool {
-		return m.Regions[codes[i]].RegionID < m.Regions[codes[j]].RegionID
-	})
-	pick := ""
-	for id, region := range m.Regions {
-		if strings.EqualFold(region.RegionCode, want) {
-			pick = id
-			break
-		}
-	}
-	if pick == "" && len(codes) > 0 {
-		pick = codes[0]
-	}
-	if pick == "" {
+	ordered := orderDERPRegions(regions, want)
+	if len(ordered) == 0 {
 		return nil, errors.New("derp map has no regions")
 	}
-	region := m.Regions[pick]
+	region := m.Regions[ordered[0].MapID]
 	var relays []derp.Relay
 	for _, node := range region.Nodes {
 		if node.HostName == "" {
@@ -541,6 +531,53 @@ func fetchDERPRelays(ctx context.Context, want string) ([]derp.Relay, error) {
 		})
 	}
 	return relays, nil
+}
+
+// derpRegion is one region from the public DERP map, reduced to what the
+// ordering needs. MapID is the JSON map key ("1"), ID the RegionID it holds.
+type derpRegion struct {
+	MapID string
+	ID    int
+	Code  string
+	Name  string
+}
+
+// regionPriority is the region preference shared by every egress endpoint on
+// a device. Both ends of a relayed pair must land in the same region, so a
+// list is only useful when the same list is chosen everywhere; the control
+// plane is meant to publish it (EGRESS-309). Until it does, the list is this
+// fixed order.
+//
+// The first entry is the user base's home region. The rest are fallbacks in a
+// fixed order, not map order, so two devices that read the same map rank the
+// same region first and can still pair.
+var regionPriority = []string{"syd", "sin", "fra", "iad", "sfo", "tok"}
+
+// orderDERPRegions returns the regions sorted by preference: the wanted code
+// first when it is present, then regionPriority in order, then any region not
+// named in the list by ascending region id. The ordering is deterministic for
+// a given map and preference, which is what lets two ends agree on a fallback.
+func orderDERPRegions(regions []derpRegion, want string) []derpRegion {
+	rank := func(code string) int {
+		for i, c := range regionPriority {
+			if strings.EqualFold(c, code) {
+				return i
+			}
+		}
+		return len(regionPriority)
+	}
+	out := append([]derpRegion(nil), regions...)
+	sort.SliceStable(out, func(i, j int) bool {
+		wi, wj := strings.EqualFold(out[i].Code, want), strings.EqualFold(out[j].Code, want)
+		if wi != wj {
+			return wi
+		}
+		if ri, rj := rank(out[i].Code), rank(out[j].Code); ri != rj {
+			return ri < rj
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 // Status reports the connection state for the local status page.
