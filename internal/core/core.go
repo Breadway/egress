@@ -5,6 +5,12 @@ package core
 
 import "time"
 
+// KnownAddrs are the public addresses that serve the DoH, relay and control
+// hosts, most useful first. A restrictive network can block one address and
+// allow another, so every client tries them in order instead of trusting a
+// single seed or a possibly stale DNS answer.
+var KnownAddrs = []string{AegisIPv4, "152.69.174.7"}
+
 const (
 	DoHURL  = "https://dns.breadway.dev/dns-query"
 	DoHHost = "dns.breadway.dev"
@@ -13,7 +19,10 @@ const (
 	DoHFallbackBootstrap = "cloudflare-dns.com=1.1.1.1,dns.quad9.net=9.9.9.9"
 	DoHListenAddr        = "127.0.0.1:7103"
 
-	AegisIPv4 = "152.69.174.7"
+	// AegisIPv4 is the known public address for the DoH, relay and control
+	// hosts. It is Charon now: the school permits Charon on 443 and blocks
+	// the old Aegis address.
+	AegisIPv4 = "140.238.198.192"
 	// PortalListenAddr is the local page that explains blocked sites. It is
 	// loopback only and answers even when the tunnel is down.
 	PortalListenAddr = "127.0.0.1:7280"

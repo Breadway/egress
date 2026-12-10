@@ -65,7 +65,10 @@ type DirectExit struct {
 	Path      string `json:"path,omitempty"`
 	PubKey    string `json:"pubkey"`
 	RelayKey  string `json:"relay_key,omitempty"`
-	Priority  int    `json:"priority,omitempty"`
+	// Device is the peer-exit device id to announce use against. A registered
+	// DERP exit carries it so the exit server knows which client to add.
+	Device   string `json:"device,omitempty"`
+	Priority int    `json:"priority,omitempty"`
 }
 
 type feedResponse struct {
@@ -74,6 +77,17 @@ type feedResponse struct {
 	Domains   []feedDomain   `json:"domains"`
 	Protocols []feedProtocol `json:"protocols,omitempty"`
 	Exits     []DirectExit   `json:"exits,omitempty"`
+	// Assignments maps a destination prefix to the exit Charon assigned it.
+	// The client routes a learned block to that exit when it needs the
+	// residential path, and to the cloud exit otherwise.
+	Assignments map[string]string `json:"assignments,omitempty"`
+	// Served maps a domain to the exit Charon assigned it. A client uses it
+	// with the addresses it resolved itself, so anycast addresses that differ
+	// from Charon's prefixes still follow the right exit.
+	Served map[string]string `json:"served,omitempty"`
+	// HubRelayKey is the hub's DERP identity, used when its public address is
+	// unreachable.
+	HubRelayKey string `json:"hub_relay_key,omitempty"`
 	// Refresh lists due sites this client has been leased to re-verify.
 	Refresh []feedDomain `json:"refresh,omitempty"`
 }
@@ -122,10 +136,13 @@ type splitReporter struct {
 	refreshFunc func([]feedDomain)
 
 	// test hooks
-	seedURL   string
-	reportURL string
-	mergeFunc func([]feedDomain, []feedProtocol)
-	exitsFunc func([]DirectExit)
+	seedURL    string
+	reportURL  string
+	mergeFunc  func([]feedDomain, []feedProtocol)
+	exitsFunc  func([]DirectExit)
+	assignFunc func(map[string]string)
+	servedFunc func(map[string]string)
+	hubKeyFunc func(string)
 }
 
 func newSplitReporter(network, dir string, logger *log.Logger) *splitReporter {
@@ -366,8 +383,63 @@ func (r *splitReporter) fetchFeed(ctx context.Context) error {
 	log.Printf("split: feed has %d domains and %d protocol notes", len(feed.Domains), len(feed.Protocols))
 	r.merge(feed.Domains, feed.Protocols)
 	r.mergeExits(feed.Exits)
+	r.mergeAssignments(feed.Assignments)
+	r.mergeServed(feed.Served)
+	r.mergeHubKey(feed.HubRelayKey)
 	r.refreshDue(feed.Refresh)
 	return nil
+}
+
+// mergeHubKey hands the hub's DERP identity to the controller, which caches it
+// so the fallback still works when the control plane is unreachable.
+func (r *splitReporter) mergeHubKey(key string) {
+	r.mu.Lock()
+	cb := r.hubKeyFunc
+	r.mu.Unlock()
+	if cb != nil && key != "" {
+		cb(key)
+	}
+}
+
+// SetHubKeyFunc receives the hub relay key with the feed.
+func (r *splitReporter) SetHubKeyFunc(fn func(string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hubKeyFunc = fn
+}
+
+// mergeAssignments hands Charon's prefix-to-exit map to the controller.
+func (r *splitReporter) mergeAssignments(assignments map[string]string) {
+	r.mu.Lock()
+	cb := r.assignFunc
+	r.mu.Unlock()
+	if cb != nil {
+		cb(assignments)
+	}
+}
+
+// SetAssignFunc receives Charon's prefix-to-exit assignments with the feed.
+func (r *splitReporter) SetAssignFunc(fn func(map[string]string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.assignFunc = fn
+}
+
+// mergeServed hands Charon's domain-to-exit map to the controller.
+func (r *splitReporter) mergeServed(served map[string]string) {
+	r.mu.Lock()
+	cb := r.servedFunc
+	r.mu.Unlock()
+	if cb != nil {
+		cb(served)
+	}
+}
+
+// SetServedFunc receives Charon's domain-to-exit map with the feed.
+func (r *splitReporter) SetServedFunc(fn func(map[string]string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.servedFunc = fn
 }
 
 // mergeExits hands the direct exit list to the controller. Exits are optional
@@ -642,7 +714,7 @@ type DomainEntry struct {
 // check that produced it, so when the check improves, old "allowed" verdicts
 // must be re-probed. Blocked verdicts are kept: they only ever cause an
 // attempt through the relay, which cannot make a working site fail.
-const probeVersion = 3
+const probeVersion = 4
 
 type Profile struct {
 	Version      int                    `json:"version"`
@@ -654,6 +726,12 @@ type Profile struct {
 	// tcp, icmp, dns. Shared between devices so a joining client can start
 	// in the right mode instead of rediscovering a UDP block.
 	Protocols map[string]string `json:"protocols,omitempty"`
+	// The control plane's last answer is cached here so an outage degrades to
+	// stale routing rather than no routing: prefix assignments, the domain to
+	// exit map, and the exit list.
+	Assignments map[string]string `json:"assignments,omitempty"`
+	Served      map[string]string `json:"served,omitempty"`
+	Exits       []DirectExit      `json:"exits,omitempty"`
 }
 
 func NewProfile(network string) *Profile {

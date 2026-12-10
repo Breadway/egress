@@ -211,10 +211,9 @@ func ProbeDomain(ctx context.Context, domain string, opts ProbeOptions) ProbeRes
 }
 
 const (
-	// probeHeadBytes is enough to see a normal site's title and framing.
-	probeHeadBytes = 8 << 10
-	// probeBlockBytes covers an appliance block page, which can carry a large
-	// inline stylesheet ahead of the text that identifies it.
+	// probeBlockBytes covers an appliance block page. A 200-status block page
+	// can carry tens of kilobytes of inline CSS ahead of its title, so every
+	// response is read this far, not only a refusal.
 	probeBlockBytes = 64 << 10
 )
 
@@ -247,7 +246,7 @@ func probeIP(ctx context.Context, domain, ip string, timeout time.Duration, ua s
 	}
 	defer tconn.Close()
 
-	status, body, err := headFetch(tconn, domain, ua, timeout)
+	status, body, location, err := headFetch(tconn, domain, ua, timeout)
 	if err != nil {
 		res.Err = err
 		if isTimeout(err) {
@@ -258,7 +257,7 @@ func probeIP(ctx context.Context, domain, ip string, timeout time.Duration, ua s
 	}
 	res.Status = status
 	res.Title = htmlTitle(body)
-	if sig := blockPageSignature(status, res.Title, body); sig != "" {
+	if sig := blockPageSignature(status, res.Title, body, location); sig != "" {
 		res.State, res.Evidence = StateBlocked, Evidence(string(EvidenceInterceptPage)+":"+sig)
 		res.Transient = false
 		return res
@@ -298,42 +297,42 @@ func probeIP(ctx context.Context, domain, ip string, timeout time.Duration, ua s
 // the body. A HEAD would be cheaper, but a filter that intercepts TLS answers
 // 200 with its own block page, and only the body distinguishes that from the
 // real site.
-func headFetch(conn net.Conn, domain, ua string, timeout time.Duration) (int, string, error) {
+func headFetch(conn net.Conn, domain, ua string, timeout time.Duration) (int, string, string, error) {
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
-		return 0, "", err
+		return 0, "", "", err
 	}
 	req := "GET / HTTP/1.1\r\nHost: " + domain + "\r\nUser-Agent: " + ua +
 		"\r\nAccept: text/html,*/*\r\nRange: bytes=0-65535\r\nConnection: close\r\n\r\n"
 	if _, err := io.WriteString(conn, req); err != nil {
-		return 0, "", err
+		return 0, "", "", err
 	}
 	br := bufio.NewReader(conn)
 	line, err := br.ReadString('\n')
 	if err != nil {
-		return 0, "", err
+		return 0, "", "", err
 	}
 	fields := strings.Fields(line)
 	if len(fields) < 2 {
-		return 0, "", fmt.Errorf("bad status line %q", line)
+		return 0, "", "", fmt.Errorf("bad status line %q", line)
 	}
 	status, err := strconv.Atoi(fields[1])
 	if err != nil {
-		return 0, "", fmt.Errorf("bad status line %q", line)
+		return 0, "", "", fmt.Errorf("bad status line %q", line)
 	}
+	location := ""
 	for {
 		header, herr := br.ReadString('\n')
 		if herr != nil || header == "\r\n" || header == "\n" {
 			break
 		}
+		if strings.HasPrefix(strings.ToLower(header), "location:") {
+			location = strings.TrimSpace(header[len("location:"):])
+		}
 	}
-	// A real page only needs its head to be judged, so stop early. A refusal
-	// needs more: an appliance's block page can put tens of kilobytes of inline
-	// CSS before its title, and a title found at 34 KB is what turned a 403
-	// into a false "allowed" here.
-	limit := probeHeadBytes
-	if status >= 400 {
-		limit = probeBlockBytes
-	}
+	// Read the same amount for every status. A block page served with 200 can
+	// put tens of kilobytes of inline CSS before its title, and a 302 can carry
+	// the appliance's block-page URL only in Location.
+	limit := probeBlockBytes
 	body := make([]byte, 0, 4096)
 	buf := make([]byte, 4096)
 	for len(body) < limit {
@@ -345,14 +344,15 @@ func headFetch(conn net.Conn, domain, ua string, timeout time.Duration) (int, st
 			break
 		}
 	}
-	return status, string(body), nil
+	return status, string(body), location, nil
 }
 
 // blockPageSignature names the appliance whose block page this is, or "" when
 // the response does not look like one. The tables live in internal/blockpage so
-// the exit router applies the same evidence rules.
-func blockPageSignature(status int, title, body string) string {
-	return blockpage.Signature(status, title, body)
+// the exit router applies the same evidence rules; the Location target is
+// passed through because a filter's redirect names the appliance there.
+func blockPageSignature(status int, title, body, location string) string {
+	return blockpage.SignatureWithLocation(status, title, body, location)
 }
 
 // htmlTitle returns the document title, trimmed.
@@ -472,10 +472,22 @@ type Proxy struct {
 	network    string
 	log        *log.Logger
 
-	mu        sync.Mutex
-	profile   *Profile
-	path      string
-	overrides Overrides
+	mu            sync.Mutex
+	profile       *Profile
+	path          string
+	overrides     Overrides
+	interceptor   *Interceptor
+	upstreamRoots *x509.CertPool
+	// blockFn lets the supervisor add the host's routes before the retry, so
+	// a blocked host on Linux actually leaves through the tunnel.
+	blockFn func(host, evidence string)
+	// warnedNoCreds keeps a credential-less install from logging the same
+	// skipped relay on every connection.
+	warnedNoCreds bool
+	// routed remembers hosts whose routes were already requested, so a request
+	// to a persisted blocked host still gets its route without a lookup per
+	// connection.
+	routed map[string]bool
 
 	probe     func(context.Context, string, ProbeOptions) ProbeResult
 	dial      func(context.Context, string, string) (net.Conn, error)
@@ -500,6 +512,7 @@ func NewProxy(network, dir, listen, relay, user, pass string, logger *log.Logger
 		pass:       pass,
 		network:    network,
 		log:        logger,
+		routed:     map[string]bool{},
 	}
 	p.dir = dir
 	p.path = ProfilePathIn(dir, network)
@@ -682,20 +695,10 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	transport := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if mode == StateBlocked && p.tunnelReady() {
-				// The tunnel holds a route for this destination, so a direct
-				// dial is the encrypted path.
-				if conn, err := p.dial(ctx, network, addr); err == nil {
-					p.relayed.Add(1)
-					return conn, nil
-				}
-				p.log.Printf("proxy: tunnel dial failed for %s; falling back to the relay", addr)
-			}
 			if mode == StateBlocked {
-				if conn, err := p.socksDial(ctx, p.relayAddr, p.user, p.pass, addr); err == nil {
+				if conn := p.tryExit(ctx, addr); conn != nil {
 					return conn, nil
 				}
-				p.log.Printf("proxy: relay failed for %s; trying direct", addr)
 			}
 			return p.dial(ctx, network, addr)
 		},
@@ -728,7 +731,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this proxy only supports CONNECT", http.StatusMethodNotAllowed)
 		return
 	}
-	host, _, err := net.SplitHostPort(r.Host)
+	host, port, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		http.Error(w, "bad target", http.StatusBadRequest)
 		return
@@ -737,33 +740,29 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	mode := p.decide(ctx, host)
+	// A host that is already known-blocked goes straight to the exit. An
+	// allowed or unknown host is intercepted so a path or category block on
+	// the actual URL can be seen.
+	if port == "443" && mode != StateBlocked && p.interceptorFor() != nil {
+		p.serveMITM(w, r, host, r.Host)
+		return
+	}
 	var upstream net.Conn
-	if mode == StateBlocked && p.tunnelReady() {
-		// Routed into the tunnel: dial directly and let WireGuard carry it.
+	if mode == StateBlocked {
+		upstream = p.tryExit(ctx, r.Host)
+	}
+	if upstream == nil {
+		// The block did not hold, or the host is allowed. A dead relay must
+		// not take a working site down.
 		upstream, err = p.dial(ctx, "tcp", r.Host)
 		if err == nil {
-			p.relayed.Add(1)
-		} else {
-			p.log.Printf("proxy: tunnel dial failed for %s (%v); falling back to the relay", r.Host, err)
-		}
-	}
-	if upstream == nil && mode == StateBlocked {
-		upstream, err = p.socksDial(ctx, p.relayAddr, p.user, p.pass, r.Host)
-		if err != nil {
-			// A dead relay must not take a working site down. Try the direct
-			// path and remember that the block did not hold this time.
-			p.log.Printf("proxy: relay failed for %s (%v); trying direct", r.Host, err)
-			upstream, err = p.dial(ctx, "tcp", r.Host)
-			if err == nil {
-				p.direct.Add(1)
+			p.direct.Add(1)
+			if mode == StateBlocked {
 				p.noteRelayFallback(r.Host)
 			}
-		} else {
-			p.relayed.Add(1)
 		}
 	} else {
-		upstream, err = p.dial(ctx, "tcp", r.Host)
-		p.direct.Add(1)
+		err = nil
 	}
 	if err != nil {
 		log.Printf("proxy: %s (%s): %v", r.Host, mode, err)
@@ -803,13 +802,20 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) decide(ctx context.Context, host string) DomainState {
 	host = core.NormalizeDomain(host)
 	if state, ok := p.overrides.Forced(host); ok {
+		if state == StateBlocked {
+			p.ensureBlockedRoute(host, string(EvidenceFeed))
+		}
 		return state
 	}
 	now := time.Now()
 	p.mu.Lock()
 	state := p.profile.State(host, now)
+	entry := p.profile.Entries[host]
 	p.mu.Unlock()
 	if state != StateUnknown {
+		if state == StateBlocked {
+			p.ensureBlockedRoute(host, string(entry.Evidence))
+		}
 		return state
 	}
 
@@ -826,6 +832,7 @@ func (p *Proxy) decide(ctx context.Context, host string) DomainState {
 	p.mu.Unlock()
 
 	if res.State == StateBlocked {
+		p.ensureBlockedRoute(host, string(res.Evidence))
 		return StateBlocked
 	}
 	return StateAllowed

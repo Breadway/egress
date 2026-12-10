@@ -41,6 +41,22 @@ var vendors = []struct{ name, marker string }{
 // response does not look like one. The name is recorded as evidence, so a
 // report says which filter produced the page.
 func Signature(status int, title, body string) string {
+	return SignatureWithLocation(status, title, body, "")
+}
+
+// SignatureWithLocation also inspects a redirect target. A filter often answers
+// with a redirect to its block page, and the target is the only place the
+// appliance names itself, so it is checked before the body and the redirect is
+// not treated as allowed on its own.
+func SignatureWithLocation(status int, title, body, location string) string {
+	if location != "" {
+		loc := strings.ToLower(location)
+		for _, sig := range urls {
+			if strings.Contains(loc, sig.marker) {
+				return sig.name
+			}
+		}
+	}
 	lower := strings.ToLower(body)
 	for _, sig := range urls {
 		if strings.Contains(lower, sig.marker) {
