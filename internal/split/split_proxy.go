@@ -495,7 +495,7 @@ type Proxy struct {
 	upstreamRoots *x509.CertPool
 	// blockFn lets the supervisor add the host's routes before the retry, so
 	// a blocked host on Linux actually leaves through the tunnel.
-	blockFn func(host, evidence string)
+	blockFn func(BlockObservation)
 	// warnedNoCreds keeps a credential-less install from logging the same
 	// skipped relay on every connection.
 	warnedNoCreds bool
@@ -503,6 +503,11 @@ type Proxy struct {
 	// to a persisted blocked host still gets its route without a lookup per
 	// connection.
 	routed map[string]bool
+	// pathBlocks is a bounded, short-lived memory of blocked paths. It stops
+	// the proxy from retrying a path that already proved blocked. It is never
+	// written to the profile or the log.
+	pathBlocks map[string]time.Time
+	pathOrder  []string
 
 	probe     func(context.Context, string, ProbeOptions) ProbeResult
 	dial      func(context.Context, string, string) (net.Conn, error)
@@ -528,6 +533,7 @@ func NewProxy(network, dir, listen, relay, user, pass string, logger *log.Logger
 		network:    network,
 		log:        logger,
 		routed:     map[string]bool{},
+		pathBlocks: map[string]time.Time{},
 	}
 	p.dir = dir
 	p.path = ProfilePathIn(dir, network)
@@ -818,7 +824,7 @@ func (p *Proxy) decide(ctx context.Context, host string) DomainState {
 	host = core.NormalizeDomain(host)
 	if state, ok := p.overrides.Forced(host); ok {
 		if state == StateBlocked {
-			p.ensureBlockedRoute(host, string(EvidenceFeed))
+			p.ensureBlockedRoute(BlockObservation{Host: host, Evidence: string(EvidenceFeed)})
 		}
 		return state
 	}
@@ -829,7 +835,7 @@ func (p *Proxy) decide(ctx context.Context, host string) DomainState {
 	p.mu.Unlock()
 	if state != StateUnknown {
 		if state == StateBlocked {
-			p.ensureBlockedRoute(host, string(entry.Evidence))
+			p.ensureBlockedRoute(BlockObservation{Host: host, Evidence: string(entry.Evidence)})
 		}
 		return state
 	}
@@ -847,7 +853,7 @@ func (p *Proxy) decide(ctx context.Context, host string) DomainState {
 	p.mu.Unlock()
 
 	if res.State == StateBlocked {
-		p.ensureBlockedRoute(host, string(res.Evidence))
+		p.ensureBlockedRoute(BlockObservation{Host: host, Evidence: string(res.Evidence)})
 		return StateBlocked
 	}
 	return StateAllowed

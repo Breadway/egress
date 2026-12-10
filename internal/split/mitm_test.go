@@ -153,8 +153,8 @@ func TestForwardMITMRetriesBlockPage(t *testing.T) {
 	}
 	p.SetInterceptor(ca)
 	var blockedHost, blockedEvidence string
-	p.SetBlockCallback(func(host, evidence string) {
-		blockedHost, blockedEvidence = host, evidence
+	p.SetBlockCallback(func(obs BlockObservation) {
+		blockedHost, blockedEvidence = obs.Host, obs.Evidence
 	})
 
 	req := &http.Request{
@@ -196,5 +196,31 @@ func TestForwardMITMRetriesBlockPage(t *testing.T) {
 	}
 	if blockedHost != "example.com" || blockedEvidence == "" {
 		t.Fatalf("block callback = %q %q, want the host and evidence", blockedHost, blockedEvidence)
+	}
+}
+
+func TestPathBlockCacheIsBoundedAndExpires(t *testing.T) {
+	p := &Proxy{pathBlocks: map[string]time.Time{}}
+	p.recordPathBlock("example.com", "/blocked")
+	if !p.pathIsBlocked("example.com", "/blocked") {
+		t.Fatal("recorded path not blocked")
+	}
+	if p.pathIsBlocked("example.com", "/other") {
+		t.Fatal("other path blocked")
+	}
+	p.mu.Lock()
+	p.pathBlocks[pathKey("example.com", "/blocked")] = time.Now().Add(-time.Second)
+	p.mu.Unlock()
+	if p.pathIsBlocked("example.com", "/blocked") {
+		t.Fatal("expired path still blocked")
+	}
+	for i := 0; i < maxPathBlocks+10; i++ {
+		p.recordPathBlock("h", fmt.Sprintf("/%d", i))
+	}
+	p.mu.Lock()
+	n := len(p.pathBlocks)
+	p.mu.Unlock()
+	if n > maxPathBlocks {
+		t.Fatalf("cache grew to %d, want at most %d", n, maxPathBlocks)
 	}
 }

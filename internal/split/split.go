@@ -732,6 +732,11 @@ type DomainStatus struct {
 	ServedBy  string
 	Unserved  bool
 	LastProbe time.Time
+	// Scope says whether this is a local verdict or a peer hint, and Expires
+	// bounds it, so the app can show "blocked here" or "reported by peers"
+	// instead of one ambiguous label.
+	Scope   string
+	Expires time.Time
 }
 
 // StatusSnapshot returns the blocked set for the local page.
@@ -749,6 +754,8 @@ func (c *Controller) StatusSnapshot() (network string, domains []DomainStatus) {
 			ServedBy:  entry.ServedBy,
 			Unserved:  entry.Unserved,
 			LastProbe: entry.LastProbe,
+			Scope:     entry.Scope,
+			Expires:   entry.Expires,
 		})
 	}
 	sort.Slice(domains, func(i, j int) bool { return domains[i].Name < domains[j].Name })

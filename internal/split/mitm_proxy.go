@@ -30,9 +30,18 @@ func (p *Proxy) interceptorFor() *Interceptor {
 	return p.interceptor
 }
 
+// BlockObservation is what the proxy saw when it marked a host. It stays in
+// memory: the path never reaches the profile, the feed or the logs.
+type BlockObservation struct {
+	Host     string
+	Path     string
+	Route    string
+	Evidence string
+}
+
 // SetBlockCallback lets the caller route a host the moment its block page is
 // seen. The Linux supervisor uses it to add the host's routes before the retry.
-func (p *Proxy) SetBlockCallback(fn func(host, evidence string)) {
+func (p *Proxy) SetBlockCallback(fn func(BlockObservation)) {
 	p.mu.Lock()
 	p.blockFn = fn
 	p.routed = map[string]bool{}
@@ -42,25 +51,73 @@ func (p *Proxy) SetBlockCallback(fn func(host, evidence string)) {
 // ensureBlockedRoute asks the supervisor to add a host's routes once. The
 // proxy can learn a block from a probe as well as from an intercepted page, and
 // both need the route before the next dial.
-func (p *Proxy) ensureBlockedRoute(host, evidence string) {
-	host = core.NormalizeDomain(host)
-	if host == "" {
+func (p *Proxy) ensureBlockedRoute(obs BlockObservation) {
+	obs.Host = core.NormalizeDomain(obs.Host)
+	if obs.Host == "" {
 		return
 	}
 	p.mu.Lock()
 	if p.routed == nil {
 		p.routed = map[string]bool{}
 	}
-	if p.routed[host] {
+	if p.routed[obs.Host] {
 		p.mu.Unlock()
 		return
 	}
-	p.routed[host] = true
+	p.routed[obs.Host] = true
 	fn := p.blockFn
 	p.mu.Unlock()
 	if fn != nil {
-		fn(host, evidence)
+		fn(obs)
 	}
+}
+
+const (
+	// maxPathBlocks bounds the in-memory path memory so a hostile site cannot
+	// grow it without limit.
+	maxPathBlocks = 256
+	pathBlockTTL  = 30 * time.Minute
+)
+
+func pathKey(host, path string) string { return host + " " + path }
+
+// recordPathBlock remembers that a path answered with a filter page. It is a
+// short-lived routing hint, not stored history.
+func (p *Proxy) recordPathBlock(host, path string) {
+	if path == "" {
+		return
+	}
+	key := pathKey(host, path)
+	p.mu.Lock()
+	if p.pathBlocks == nil {
+		p.pathBlocks = map[string]time.Time{}
+	}
+	if _, ok := p.pathBlocks[key]; !ok {
+		p.pathOrder = append(p.pathOrder, key)
+	}
+	p.pathBlocks[key] = time.Now().Add(pathBlockTTL)
+	for len(p.pathOrder) > maxPathBlocks {
+		old := p.pathOrder[0]
+		p.pathOrder = p.pathOrder[1:]
+		delete(p.pathBlocks, old)
+	}
+	p.mu.Unlock()
+}
+
+// pathIsBlocked reports whether this exact path was recently seen blocked.
+func (p *Proxy) pathIsBlocked(host, path string) bool {
+	key := pathKey(host, path)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	expires, ok := p.pathBlocks[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(expires) {
+		delete(p.pathBlocks, key)
+		return false
+	}
+	return true
 }
 
 // serveMITM terminates TLS for one CONNECT, reads the real request, and watches
@@ -157,7 +214,21 @@ func (p *Proxy) forwardMITM(client *tls.Conn, req *http.Request, host, target st
 		}
 	}
 
-	mode := p.decide(ctx, host)
+	path := req.URL.Path
+	// A path that already answered with a filter page goes straight to the
+	// exit for a while instead of paying for the direct attempt again.
+	mode := StateBlocked
+	if !p.pathIsBlocked(host, path) {
+		mode = p.decide(ctx, host)
+	}
+	route := "direct"
+	if mode == StateBlocked {
+		if p.tunnelReady() {
+			route = "tunnel"
+		} else {
+			route = "relay"
+		}
+	}
 	upstream, err := p.dialForMode(ctx, mode, target)
 	if err != nil {
 		writeProxyError(client, http.StatusBadGateway, "upstream: "+err.Error())
@@ -208,7 +279,7 @@ func (p *Proxy) forwardMITM(client *tls.Conn, req *http.Request, host, target st
 		head, _ := io.ReadAll(io.LimitReader(resp.Body, probeBlockBytes))
 		sig := responseBlockSignature(resp.StatusCode, htmlTitle(string(head)), head, resp.Header.Get("Location"))
 		if sig != "" {
-			p.markBlocked(host, string(EvidenceInterceptPage)+":"+sig)
+			p.markBlocked(host, string(EvidenceInterceptPage)+":"+sig, path, route)
 			resp.Body.Close()
 			if replayable && retrySafe(req, body) {
 				if retry, rerr := p.retryMITM(ctx, req, host, target, body); rerr == nil {
@@ -351,7 +422,7 @@ func (p *Proxy) noteNoRelayCreds() {
 
 // markBlocked records the host so the next request goes through the exit. The
 // evidence names the filter whose page was seen.
-func (p *Proxy) markBlocked(host, evidence string) {
+func (p *Proxy) markBlocked(host, evidence, path, route string) {
 	host = core.NormalizeDomain(host)
 	if host == "" {
 		return
@@ -363,7 +434,8 @@ func (p *Proxy) markBlocked(host, evidence string) {
 		p.log.Printf("proxy: save profile after block: %v", err)
 	}
 	p.mu.Unlock()
-	p.ensureBlockedRoute(host, evidence)
+	p.recordPathBlock(host, path)
+	p.ensureBlockedRoute(BlockObservation{Host: host, Path: path, Route: route, Evidence: evidence})
 }
 
 func isHTMLResponse(contentType string) bool {
