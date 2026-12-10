@@ -489,13 +489,24 @@ func (c *Controller) probe(domain string) {
 	}
 	if res.State == StateBlocked {
 		if reason := c.sinkholeHint(context.Background(), domain, parseProbeIPs(res.IPs)); reason != "" {
-			res.Evidence = EvidenceDNSSinkhole
+			// Only an already strong verdict is promoted. A private answer from
+			// the startup gateway is not proof on its own: it can be a captive
+			// portal, a split-horizon resolver, or a stale gateway after a roam.
+			if strongBlockEvidence(res.Evidence) {
+				res.Evidence = EvidenceDNSSinkhole
+			}
 			log.Printf("split: %s looks DNS-sinkholed: %s", domain, reason)
 		}
 	}
 
 	now := time.Now()
 	c.mu.Lock()
+	if c.generation.Load() != gen {
+		// A roam during the DNS comparison above must not write this result
+		// into the new network's profile.
+		c.mu.Unlock()
+		return
+	}
 	before := c.profile.State(domain, now)
 	if recordProbeOutcome(c.profile, domain, res, now) {
 		c.saveLocked()
@@ -510,7 +521,7 @@ func (c *Controller) probe(domain string) {
 		// Release only the addresses no other blocked domain still owns.
 		owned := map[string]bool{}
 		for other, ips := range c.blockedIPs {
-			if other == domain || c.profile.State(other, now) != StateBlocked {
+			if other == domain || !c.ownsRouteLocked(other, now) {
 				continue
 			}
 			for _, ip := range ips {
@@ -651,6 +662,17 @@ func (c *Controller) Run(ctx context.Context) {
 	}
 }
 
+// ownsRouteLocked reports whether a domain may keep its host routes: a live
+// block verdict, or a forced block override, which has no probe verdict. The
+// caller holds c.mu.
+func (c *Controller) ownsRouteLocked(domain string, now time.Time) bool {
+	if c.profile.State(domain, now) == StateBlocked {
+		return true
+	}
+	forced, ok := c.overrides.Forced(domain)
+	return ok && forced == StateBlocked
+}
+
 // ReconcileRoutes drops host routes whose verdict has expired or changed. An
 // address stays while any other blocked domain still owns it, so removing one
 // domain's verdict never breaks another's route.
@@ -665,9 +687,7 @@ func (c *Controller) ReconcileRoutes(now time.Time) {
 	}
 	owners := map[string]int{}
 	for domain, ips := range c.blockedIPs {
-		// A forced override is a live owner too: it has no probe verdict.
-		forced, isForced := c.overrides.Forced(domain)
-		if c.profile.State(domain, now) != StateBlocked && !(isForced && forced == StateBlocked) {
+		if !c.ownsRouteLocked(domain, now) {
 			delete(c.blockedIPs, domain)
 			continue
 		}

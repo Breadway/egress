@@ -130,11 +130,9 @@ func (p *Proxy) pathIsBlocked(host, path string) bool {
 	if !ok {
 		return false
 	}
-	if time.Now().After(expires) {
-		delete(p.pathBlocks, key)
-		return false
-	}
-	return true
+	// An expired key stays in the map so its order slot is reused on relearn,
+	// instead of appending a duplicate and growing pathOrder without bound.
+	return time.Now().Before(expires)
 }
 
 // serveMITM terminates TLS for one CONNECT, reads the real request, and watches
