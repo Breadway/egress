@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -295,9 +296,20 @@ func VerifyAll(p platform.Interface, tcfg core.TunnelConfig, checkSplit bool) er
 // VerifyAllWithin is VerifyAll with a bounded window for the tunnel and probe
 // to converge, used by install where the WebSocket fallback is still coming
 // up. A zero window keeps the immediate behaviour.
+// shouldConverge reports whether waiting can still change the outcome. A
+// --no-tunnel install never starts WireGuard, so a down tunnel is expected
+// there and waiting would only burn the full window; the exception is a
+// Windows split install, whose relay tunnel is still expected to come up.
+func shouldConverge(r Results, tcfg core.TunnelConfig, goos string) bool {
+	if tcfg.NoTunnel && !(goos == "windows" && tcfg.Split) {
+		return false
+	}
+	return tunnelUnsettled(r)
+}
+
 func VerifyAllWithin(p platform.Interface, tcfg core.TunnelConfig, checkSplit bool, window time.Duration) error {
 	r := RunChecks(p, tcfg)
-	if window > 0 && tunnelUnsettled(r) {
+	if window > 0 && shouldConverge(r, tcfg, runtime.GOOS) {
 		fmt.Printf("[wait] %s is not reachable yet; waiting up to %s for the tunnel to converge\n",
 			core.AegisTunnelIP, window)
 		r = convergeTunnel(r, window, TunnelConvergePoll, func(r *Results) {
