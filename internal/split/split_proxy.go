@@ -197,11 +197,19 @@ func ProbeDomain(ctx context.Context, domain string, opts ProbeOptions) ProbeRes
 			res.Err = one.Err
 		}
 	}
+	// Every path out carries the addresses that were tried, so a caller that
+	// routes or compares DNS does not have to resolve the name again.
+	withIPs := func(one ProbeResult) ProbeResult {
+		if len(one.IPs) == 0 {
+			one.IPs = res.IPs
+		}
+		return one
+	}
 	if blocked != nil {
-		return *blocked
+		return withIPs(*blocked)
 	}
 	if weak != nil {
-		return *weak
+		return withIPs(*weak)
 	}
 	res.Transient = true
 	if res.Err == nil {

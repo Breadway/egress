@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -88,6 +89,7 @@ func (p *Proxy) recordPathBlock(host, path string) {
 		return
 	}
 	key := pathKey(host, path)
+	now := time.Now()
 	p.mu.Lock()
 	if p.pathBlocks == nil {
 		p.pathBlocks = map[string]time.Time{}
@@ -95,11 +97,26 @@ func (p *Proxy) recordPathBlock(host, path string) {
 	if _, ok := p.pathBlocks[key]; !ok {
 		p.pathOrder = append(p.pathOrder, key)
 	}
-	p.pathBlocks[key] = time.Now().Add(pathBlockTTL)
-	for len(p.pathOrder) > maxPathBlocks {
-		old := p.pathOrder[0]
-		p.pathOrder = p.pathOrder[1:]
-		delete(p.pathBlocks, old)
+	p.pathBlocks[key] = now.Add(pathBlockTTL)
+	if len(p.pathBlocks) > maxPathBlocks {
+		// Rebuild instead of evicting a FIFO key: a relearned key keeps its
+		// old order slot, and popping it would delete the fresh entry.
+		live := make([]string, 0, len(p.pathBlocks))
+		for k, exp := range p.pathBlocks {
+			if now.After(exp) {
+				delete(p.pathBlocks, k)
+				continue
+			}
+			live = append(live, k)
+		}
+		sort.Slice(live, func(i, j int) bool { return p.pathBlocks[live[i]].After(p.pathBlocks[live[j]]) })
+		if len(live) > maxPathBlocks {
+			for _, k := range live[maxPathBlocks:] {
+				delete(p.pathBlocks, k)
+			}
+			live = live[:maxPathBlocks]
+		}
+		p.pathOrder = live
 	}
 	p.mu.Unlock()
 }
@@ -320,11 +337,10 @@ func keepAlive(req *http.Request, resp *http.Response) bool {
 // effect. A request with no body is safe; GET, HEAD and OPTIONS are safe even
 // with one. A POST with a body is not.
 func retrySafe(req *http.Request, body []byte) bool {
-	if len(body) == 0 {
-		return true
-	}
+	// Only idempotent methods. An empty POST, PATCH or DELETE can still have a
+	// side effect, so an empty body is not enough on its own.
 	switch req.Method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
 		return true
 	}
 	return false

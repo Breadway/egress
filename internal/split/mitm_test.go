@@ -199,6 +199,30 @@ func TestForwardMITMRetriesBlockPage(t *testing.T) {
 	}
 }
 
+// An empty POST can still have a side effect, so only idempotent methods are
+// replayed after a block page.
+func TestRetrySafeOnlyForIdempotentMethods(t *testing.T) {
+	cases := []struct {
+		method string
+		body   []byte
+		want   bool
+	}{
+		{"GET", nil, true},
+		{"HEAD", []byte("x"), true},
+		{"OPTIONS", nil, true},
+		{"POST", nil, false},
+		{"PATCH", nil, false},
+		{"DELETE", nil, false},
+		{"PUT", []byte("x"), false},
+	}
+	for _, tc := range cases {
+		req, _ := http.NewRequest(tc.method, "https://example.com/", nil)
+		if got := retrySafe(req, tc.body); got != tc.want {
+			t.Errorf("%s body=%d: %v, want %v", tc.method, len(tc.body), got, tc.want)
+		}
+	}
+}
+
 func TestPathBlockCacheIsBoundedAndExpires(t *testing.T) {
 	p := &Proxy{pathBlocks: map[string]time.Time{}}
 	p.recordPathBlock("example.com", "/blocked")

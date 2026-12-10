@@ -937,6 +937,9 @@ func (p *Profile) State(domain string, now time.Time) DomainState {
 	if entry.State == StateAllowed && !entry.LastOK.IsZero() && now.Sub(entry.LastOK) > allowedTTL {
 		return StateUnknown
 	}
+	// A hint still routes, but only inside its short lease (the expiry check
+	// above): a TLS stall is often the only signal on a filtered network, and
+	// a peer report is never a block because AddHint stores StateUnknown.
 	return entry.State
 }
 
@@ -1047,7 +1050,8 @@ func (p *Profile) AddHint(domain, servedBy string, unserved, contested bool, now
 	entry.ServedBy = servedBy
 	entry.Unserved = unserved
 	entry.Contested = contested
-	entry.LastProbe = now
+	// LastProbe is deliberately left alone: a feed poll is not an observation,
+	// and renewing it would keep the domain from being verified.
 	p.Entries[domain] = entry
 	p.Updated = now
 	return !ok, changed
@@ -1065,6 +1069,10 @@ func (p *Profile) AddAllowed(domain string, evidence Evidence, now time.Time) {
 	entry.State = StateAllowed
 	entry.Evidence = evidence
 	entry.Failures = 0
+	entry.Scope = ScopeLocal
+	entry.Kind = ""
+	entry.Expires = time.Time{}
+	entry.LastOK = now
 	if entry.LearnedAt.IsZero() {
 		entry.LearnedAt = now
 	}
@@ -1075,14 +1083,10 @@ func (p *Profile) AddAllowed(domain string, evidence Evidence, now time.Time) {
 // BlockedDomains returns the domains currently routed into the tunnel.
 func (p *Profile) BlockedDomains(now time.Time) []string {
 	var out []string
-	for domain, entry := range p.Entries {
-		if entry.State != StateBlocked {
-			continue
+	for domain := range p.Entries {
+		if p.State(domain, now) == StateBlocked {
+			out = append(out, domain)
 		}
-		if !entry.Expires.IsZero() && now.After(entry.Expires) {
-			continue
-		}
-		out = append(out, domain)
 	}
 	return out
 }
@@ -1177,8 +1181,17 @@ func LoadProfile(path, network string) (*Profile, error) {
 			default:
 				entry.Scope = ScopeLocal
 				if entry.Expires.IsZero() {
+					// The lease starts from when the verdict was actually
+					// observed, so a restart cannot renew an old block.
+					observed := entry.LearnedAt
+					if entry.LastProbe.After(observed) {
+						observed = entry.LastProbe
+					}
+					if observed.IsZero() {
+						observed = now
+					}
 					entry.Kind = kindForEvidence(entry.Evidence)
-					entry.Expires = now.Add(ttlForEvidence(entry.Evidence))
+					entry.Expires = observed.Add(ttlForEvidence(entry.Evidence))
 				}
 				p.Entries[domain] = entry
 			}

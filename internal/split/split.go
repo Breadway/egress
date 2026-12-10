@@ -373,21 +373,28 @@ func (c *Controller) MarkBlocked(host, evidence string) {
 	if evidence == "" {
 		evidence = string(EvidenceInterceptPage)
 	}
-	now := time.Now()
 	c.mu.Lock()
-	c.profile.AddBlocked(host, Evidence(evidence), now)
-	c.saveLocked()
+	gen := c.generation.Load()
 	resolve := c.resolve
 	c.mu.Unlock()
-
 	if resolve == nil {
 		resolve = core.LookupHost
 	}
+	// Resolve before committing: a route to an address the network will not
+	// carry is worse than no route, and a network switch in between must not
+	// leave the old network's block behind.
 	ips, err := resolve(context.Background(), host)
 	if err != nil || len(ips) == 0 {
 		return
 	}
+	now := time.Now()
 	c.mu.Lock()
+	if c.generation.Load() != gen {
+		c.mu.Unlock()
+		return
+	}
+	c.profile.AddBlocked(host, Evidence(evidence), now)
+	c.saveLocked()
 	c.trackIPsLocked(host, ips)
 	c.mu.Unlock()
 	if c.routes != nil {
@@ -451,15 +458,22 @@ func (c *Controller) Observe(domain string) {
 }
 
 func (c *Controller) probe(domain string) {
-	c.sem <- struct{}{}
+	// Snapshot the network before the probe starts: a switch during the probe
+	// must discard the answer, and the answer must not be attributed to the
+	// network that replaced it.
+	c.mu.Lock()
 	gen := c.generation.Load()
+	iface := c.iface
+	tunnelDev := c.tunnelDev
+	c.mu.Unlock()
+	c.sem <- struct{}{}
 	opts := ProbeOptions{
-		Interface: c.iface,
+		Interface: iface,
 		Timeout:   ProbeTimeout,
 		Resolve:   core.LookupHost,
 	}
-	if c.tunnelDev != "" {
-		dev := c.tunnelDev
+	if tunnelDev != "" {
+		dev := tunnelDev
 		opts.TunnelStatus = func(ctx context.Context, domain string) (int, error) {
 			return tunnelStatus(ctx, domain, dev)
 		}
@@ -468,10 +482,9 @@ func (c *Controller) probe(domain string) {
 	<-c.sem
 	if c.generation.Load() != gen {
 		// The network changed while the probe ran. Its answer belongs to the
-		// old profile, so drop it instead of writing it into the new one.
-		c.mu.Lock()
-		delete(c.probing, domain)
-		c.mu.Unlock()
+		// old profile. SetNetwork already cleared the probing map, so there is
+		// nothing to delete here, and deleting would clear the new network's
+		// marker for the same domain.
 		return
 	}
 	if res.State == StateBlocked {
@@ -494,7 +507,21 @@ func (c *Controller) probe(domain string) {
 		c.trackIPsLocked(domain, parseProbeIPs(res.IPs))
 	}
 	if allowedNow && before == StateBlocked {
-		remove = c.blockedIPs[domain]
+		// Release only the addresses no other blocked domain still owns.
+		owned := map[string]bool{}
+		for other, ips := range c.blockedIPs {
+			if other == domain || c.profile.State(other, now) != StateBlocked {
+				continue
+			}
+			for _, ip := range ips {
+				owned[ip] = true
+			}
+		}
+		for _, ip := range c.blockedIPs[domain] {
+			if !owned[ip] {
+				remove = append(remove, ip)
+			}
+		}
 		delete(c.blockedIPs, domain)
 	}
 	delete(c.probing, domain)
@@ -638,7 +665,9 @@ func (c *Controller) ReconcileRoutes(now time.Time) {
 	}
 	owners := map[string]int{}
 	for domain, ips := range c.blockedIPs {
-		if c.profile.State(domain, now) != StateBlocked {
+		// A forced override is a live owner too: it has no probe verdict.
+		forced, isForced := c.overrides.Forced(domain)
+		if c.profile.State(domain, now) != StateBlocked && !(isForced && forced == StateBlocked) {
 			delete(c.blockedIPs, domain)
 			continue
 		}
@@ -825,8 +854,11 @@ func (c *Controller) StatusSnapshot() (network string, domains []DomainStatus) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	network = c.network
+	now := time.Now()
 	for name, entry := range c.profile.Entries {
-		if entry.State != StateBlocked {
+		// Show the effective verdict, not a raw row: an expired lease or a
+		// non-routing hint is not a block.
+		if c.profile.State(name, now) != StateBlocked {
 			continue
 		}
 		domains = append(domains, DomainStatus{
