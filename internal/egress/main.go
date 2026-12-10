@@ -130,6 +130,8 @@ func realMain() error {
 		return cmdPeerExit(args)
 	case "exit":
 		return cmdExit(args)
+	case "hub":
+		return cmdHub(args)
 	case "gui":
 		return cmdGUI(args)
 	case "tray":
@@ -146,6 +148,8 @@ func realMain() error {
 		return cmdPortal(args)
 	case "proxy":
 		return cmdProxy(args)
+	case "intercept":
+		return cmdIntercept(args)
 	case "update":
 		return cmdUpdate(args)
 	case "update-sign":
@@ -204,6 +208,7 @@ Commands:
   gui          open the desktop app (--tray starts hidden in the tray)
   tray         run the notification icon (Windows)
   proxy        run the per-user split proxy and PAC (Windows split mode)
+  intercept    install or inspect the local TLS interception CA (Linux)
   update       check for or apply a signed update over the tunnel
   update-sign  sign a release manifest (publisher side)
   update-keygen make an Ed25519 update signing key
@@ -623,7 +628,11 @@ func runInstall(plat platform, args []string) (err error) {
 	time.Sleep(500 * time.Millisecond)
 
 	fmt.Println()
-	if err := verifyAll(plat, tcfg, false); err != nil {
+	// Install starts the service and verifies immediately, but on a network
+	// with UDP blocked the WebSocket fallback needs a failed probe and a relay
+	// handshake (about 26s) before the exit answers. Wait for it instead of
+	// parking and tearing down a setup that is still coming up.
+	if err := verifyAllWithin(plat, tcfg, false, tunnelConvergeWindow); err != nil {
 		// Networking goes back to its pre-install state first, so a failed
 		// install never leaves the user offline, then the install parks for
 		// the next release. The report carries what went wrong.
@@ -775,6 +784,12 @@ func cmdSupervise(args []string) error {
 			// set for both the exit and Aegis, so the routed destinations and
 			// the peer allowed-ips move together.
 			direct = newDirectExit(ps, splitDev, relay, appLogger())
+			direct.SetAssignFunc(func(prefixes []string) map[string][]string {
+				if splitter == nil {
+					return nil
+				}
+				return splitter.PrefixExits(prefixes)
+			})
 			routes.OnChange(direct.SetPrefixes)
 		}
 		splitter = split.NewController(network, iface, routes, appLogger())
@@ -790,6 +805,26 @@ func cmdSupervise(args []string) error {
 	}
 
 	sup := supervisor.New(plat, resolver, wst, appLogger(), !*noTunnel, !*noFallback)
+	// The last fallback is the hub over DERP. The relay list and the hub's
+	// relay key come from the control plane, and DNS and the control plane
+	// then ride the same WireGuard link, so one path restores everything.
+	if relay != nil && splitter != nil {
+		sup.SetHubDERP(func() (string, func(), error) {
+			key := splitter.HubRelayKey()
+			if key == "" {
+				return "", nil, errors.New("no hub relay key learned yet")
+			}
+			remote, err := decodeKey(key)
+			if err != nil {
+				return "", nil, fmt.Errorf("hub relay key: %w", err)
+			}
+			link, err := relay.Attach(remote)
+			if err != nil {
+				return "", nil, err
+			}
+			return link.LocalAddr(), func() { link.Close() }, nil
+		})
+	}
 	sup.Iface, sup.Gateway = iface, gateway
 	sup.NetworkID = func(iface, gateway string) (string, []string) {
 		id, rec := currentNetwork(iface, gateway)
@@ -808,6 +843,9 @@ func cmdSupervise(args []string) error {
 	if direct != nil {
 		go direct.Run(ctx)
 		go newPeerExitPoller(direct, appLogger()).Run(ctx)
+	}
+	if splitter != nil && interceptMarkerEnabled() {
+		startLinuxIntercept(ctx, splitter, network)
 	}
 	// A split install has no direct tunnel of its own but does own wg0ws, which
 	// is where its peers live; the same condition the splitter uses applies.

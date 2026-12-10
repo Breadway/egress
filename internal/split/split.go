@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,6 +46,18 @@ type Controller struct {
 	blockedIPs map[string][]string
 	// exits are the direct exits published with the feed.
 	exits []DirectExit
+	// assignments is Charon's prefix-to-exit map from the feed. It decides
+	// which learned blocks need the residential exit.
+	assignments map[string]string
+	// served maps a blocked domain to the exit Charon assigned it. It is the
+	// primary signal because anycast addresses can differ from Charon's.
+	served map[string]string
+	// hubRelayKey is the hub's DERP identity, cached from the feed so the
+	// fallback survives a control-plane outage.
+	hubRelayKey string
+	// resolve turns a host into the addresses to route. Tests inject it;
+	// production uses the client resolver.
+	resolve func(context.Context, string) ([]net.IP, error)
 	// shareReports controls outbound learning only. The feed is still read, so
 	// a device that stops sharing keeps receiving the circle's blocks.
 	shareReports atomic.Bool
@@ -60,6 +75,15 @@ func NewController(network, iface string, routes *RouteManager, logger *log.Logg
 	c.overrides = LoadOverrides(ProfileDir())
 	c.shareReports.Store(true)
 	c.load(network)
+	// Start from the control plane's last answer so routing survives an
+	// outage until the feed refreshes it.
+	c.mu.Lock()
+	if c.profile != nil {
+		c.assignments = c.profile.Assignments
+		c.served = c.profile.Served
+		c.exits = append([]DirectExit(nil), c.profile.Exits...)
+	}
+	c.mu.Unlock()
 	// Clear routes left by a previous process. The supervisor calls SetNetwork
 	// right after this with the same network, which returns early, so startup
 	// is the only chance to remove kernel routes nobody tracks yet.
@@ -67,6 +91,12 @@ func NewController(network, iface string, routes *RouteManager, logger *log.Logg
 	c.reporter = newSplitReporter(network, ProfileDir(), logger)
 	c.reporter.SetMergeFunc(c.mergeFeed)
 	c.reporter.SetRefreshFunc(c.refreshSites)
+	c.reporter.SetAssignFunc(c.SetAssignments)
+	c.reporter.SetServedFunc(c.SetServed)
+	c.reporter.SetHubKeyFunc(c.SetHubRelayKey)
+	if data, err := os.ReadFile(hubRelayKeyPath()); err == nil {
+		c.hubRelayKey = strings.TrimSpace(string(data))
+	}
 	go c.refreshProtocols()
 	return c
 }
@@ -88,6 +118,10 @@ func (c *Controller) SetExitsHandler(fn func([]DirectExit)) {
 	c.reporter.SetExitsFunc(func(list []DirectExit) {
 		c.mu.Lock()
 		c.exits = append([]DirectExit(nil), list...)
+		if c.profile != nil && !slices.Equal(c.profile.Exits, list) {
+			c.profile.Exits = append([]DirectExit(nil), list...)
+			c.saveLocked()
+		}
 		c.mu.Unlock()
 		if fn != nil {
 			fn(list)
@@ -182,6 +216,167 @@ func (c *Controller) HandleAnswer(domain string, ips []net.IP, ttl time.Duration
 		return
 	}
 	c.startProbe(domain, probeCooldown)
+}
+
+// SetAssignments records Charon's prefix-to-exit map. The client keeps learning
+// blocks as usual; the map only decides where each learned block leaves. It is
+// cached in the profile so an outage keeps the last routing.
+func (c *Controller) SetAssignments(assignments map[string]string) {
+	c.mu.Lock()
+	c.assignments = assignments
+	if c.profile != nil {
+		c.profile.Assignments = assignments
+		c.saveLocked()
+	}
+	c.mu.Unlock()
+}
+
+// SetServed records Charon's domain-to-exit map. It is the primary signal
+// because the client resolves its own anycast addresses. It is cached in the
+// profile for the same reason as the assignments.
+func (c *Controller) SetServed(served map[string]string) {
+	c.mu.Lock()
+	c.served = served
+	if c.profile != nil {
+		c.profile.Served = served
+		c.saveLocked()
+	}
+	c.mu.Unlock()
+}
+
+// hubRelayKeyPath is a variable so tests can point it at a temporary directory.
+var hubRelayKeyPath = func() string { return filepath.Join(ProfileDir(), "hub-relay-key") }
+
+// SetHubRelayKey records the hub's DERP identity and caches it. The fallback
+// has to work exactly when the control plane cannot be reached, so the value
+// must outlive the feed.
+func (c *Controller) SetHubRelayKey(key string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	changed := c.hubRelayKey != key
+	c.hubRelayKey = key
+	c.mu.Unlock()
+	if !changed {
+		return
+	}
+	path := hubRelayKeyPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(key+"\n"), 0600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+// HubRelayKey is the hub's DERP identity, or empty when never learned.
+func (c *Controller) HubRelayKey() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hubRelayKey
+}
+
+// PrefixExits groups routed prefixes by the exit Charon assigned. A learned
+// block whose domain Charon says needs the residential exit goes there even
+// when its anycast address differs from Charon's prefix. Without a domain
+// verdict the most specific matching prefix wins, and a block with neither
+// stays on the cloud exit (the empty key). This is adaptive: a freshly learned
+// block defaults to Charon and moves to the residential exit on the next feed
+// once Charon has probed it.
+func (c *Controller) PrefixExits(prefixes []string) map[string][]string {
+	c.mu.Lock()
+	assignments := make(map[string]string, len(c.assignments))
+	for prefix, exit := range c.assignments {
+		assignments[prefix] = exit
+	}
+	served := make(map[string]string, len(c.served))
+	for domain, exit := range c.served {
+		served[domain] = exit
+	}
+	ipExit := map[string]string{}
+	for domain, ips := range c.blockedIPs {
+		exit := served[domain]
+		if exit == "" {
+			continue
+		}
+		for _, ip := range ips {
+			ipExit[ip] = exit
+		}
+	}
+	c.mu.Unlock()
+
+	type assignedNet struct {
+		net  *net.IPNet
+		exit string
+		ones int
+	}
+	nets := make([]assignedNet, 0, len(assignments))
+	for prefix, exit := range assignments {
+		_, block, err := net.ParseCIDR(prefix)
+		if err != nil {
+			continue
+		}
+		ones, _ := block.Mask.Size()
+		nets = append(nets, assignedNet{net: block, exit: exit, ones: ones})
+	}
+
+	out := map[string][]string{}
+	for _, p := range prefixes {
+		exit := ipExit[p]
+		if exit == "" {
+			if ip := net.ParseIP(p); ip != nil {
+				best := -1
+				for _, candidate := range nets {
+					if !candidate.net.Contains(ip) {
+						continue
+					}
+					if candidate.ones > best {
+						best = candidate.ones
+						exit = candidate.exit
+					}
+				}
+			}
+		}
+		out[exit] = append(out[exit], p)
+	}
+	return out
+}
+
+// MarkBlocked records a host seen behind a filter's block page and routes its
+// addresses through the tunnel so the interception proxy's retry leaves the
+// network. The evidence string names the filter whose page was detected.
+func (c *Controller) MarkBlocked(host, evidence string) {
+	host = core.NormalizeDomain(host)
+	if host == "" {
+		return
+	}
+	if evidence == "" {
+		evidence = string(EvidenceInterceptPage)
+	}
+	now := time.Now()
+	c.mu.Lock()
+	c.profile.AddBlocked(host, Evidence(evidence), now)
+	c.saveLocked()
+	resolve := c.resolve
+	c.mu.Unlock()
+
+	if resolve == nil {
+		resolve = core.LookupHost
+	}
+	ips, err := resolve(context.Background(), host)
+	if err != nil || len(ips) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.trackIPsLocked(host, ips)
+	c.mu.Unlock()
+	if c.routes != nil {
+		c.routes.Add(ips, 0, time.Now())
+	}
 }
 
 // tunnelStatus fetches the same URL over the tunnel interface. Split mode

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"egress/internal/core"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,9 +66,10 @@ func New(gateway string, logger *log.Logger) *Resolver {
 		listenAddr: core.DoHListenAddr,
 		host:       core.DoHHost,
 		gateway:    gateway,
-		// Seed with the known address so the very first query works even if the
-		// gateway resolver is unavailable or slow.
-		addrs: []string{core.AegisIPv4},
+		// Seed with every known address, then the last addresses that worked,
+		// so the very first query works even if the gateway resolver is
+		// unavailable, slow, or returns a blocked one.
+		addrs: mergeAddresses(loadSavedAddrs(), core.KnownAddrs...),
 		log:   logger,
 	}
 	transport := r.newTransport()
@@ -268,27 +272,72 @@ func (r *Resolver) refresh(ctx context.Context) error {
 	}
 
 	r.mu.Lock()
-	r.addrs = mergeAddresses(v4, core.AegisIPv4)
+	r.addrs = mergeAddresses(v4, core.KnownAddrs...)
+	saved := append([]string(nil), r.addrs...)
 	r.mu.Unlock()
+	saveAddrs(saved)
 	r.log.Printf("bootstrap %s via gateway %q: %v", r.host, gateway, v4)
 	return nil
 }
 
-// mergeAddresses appends the seeded Aegis address to a bootstrap answer if it
-// is missing, so a filtered or stale gateway answer never removes the one
-// address known to host the listener.
-func mergeAddresses(addrs []string, seed string) []string {
-	seen := make(map[string]bool, len(addrs)+1)
-	out := make([]string, 0, len(addrs)+1)
+// savedAddrsPath keeps the last working addresses across restarts. The
+// resolver is the thing that has to work when everything else is down, so it
+// cannot depend on a fresh bootstrap.
+func savedAddrsPath() string { return filepath.Join(core.StateDir(), "doh-addrs.json") }
+
+func loadSavedAddrs() []string {
+	data, err := os.ReadFile(savedAddrsPath())
+	if err != nil {
+		return nil
+	}
+	var addrs []string
+	if err := json.Unmarshal(data, &addrs); err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(addrs))
+	for _, addr := range addrs {
+		if net.ParseIP(addr) != nil {
+			out = append(out, addr)
+		}
+	}
+	return out
+}
+
+func saveAddrs(addrs []string) {
+	data, err := json.Marshal(addrs)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(savedAddrsPath()), 0700); err != nil {
+		return
+	}
+	tmp := savedAddrsPath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, savedAddrsPath())
+}
+
+// mergeAddresses puts the seeded known addresses first, then the bootstrap
+// answer. The gateway can return an address the network now blocks, and the
+// seeded addresses are the ones the operator knows are allowed, so they must
+// be tried before the stale answer rather than after it.
+func mergeAddresses(addrs []string, seeds ...string) []string {
+	seen := make(map[string]bool, len(addrs)+len(seeds))
+	out := make([]string, 0, len(addrs)+len(seeds))
+	for _, seed := range seeds {
+		if seed == "" || seen[seed] {
+			continue
+		}
+		seen[seed] = true
+		out = append(out, seed)
+	}
 	for _, addr := range addrs {
 		if seen[addr] {
 			continue
 		}
 		seen[addr] = true
 		out = append(out, addr)
-	}
-	if !seen[seed] {
-		out = append(out, seed)
 	}
 	return out
 }
@@ -316,8 +365,13 @@ func (r *Resolver) exchange(ctx context.Context, query []byte) ([]byte, error) {
 	}
 	// The primary path is dead for this query. Try a public resolver rather
 	// than handing the application a failure: on a blocked network the
-	// difference is "no internet" versus "works, unfiltered".
-	if body, ferr := r.exchangeFallbacks(ctx, query); ferr == nil {
+	// difference is "no internet" versus "works, unfiltered". The fallback
+	// chain gets its own bounded context: the caller's deadline has usually
+	// been spent by the primary and its retry, and inheriting it would fail
+	// every fallback instantly and arm their cooldowns.
+	fbCtx, cancel := context.WithTimeout(context.Background(), fallbackBudget)
+	defer cancel()
+	if body, ferr := r.exchangeFallbacks(fbCtx, query); ferr == nil {
 		r.failures.Store(0)
 		return body, nil
 	}
