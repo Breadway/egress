@@ -389,14 +389,14 @@ func (l *Learner) probeAny(ctx context.Context, domain string, ips []string, mar
 	var best ProbeResult
 	for _, ip := range ips {
 		res := l.probeFn(ctx, domain, ip, mark)
-		if res.Status != 0 {
+		if res.Works() {
+			// One working address is enough; do not stop at a block page
+			// from another address.
 			return res
 		}
-		if res.Handshake {
+		if best.Err == nil && best.Status == 0 && best.BlockPage == "" {
 			best = res
-			continue
-		}
-		if best.Err == nil && best.Status == 0 && !best.Handshake {
+		} else if !best.Handshake && res.Handshake {
 			best = res
 		}
 	}
@@ -446,21 +446,19 @@ func (l *Learner) probe(ctx context.Context, domain, ip string, mark int) ProbeR
 	if convErr != nil {
 		return ProbeResult{Handshake: true, Err: fmt.Errorf("unexpected status %q", fields[1])}
 	}
-	sig := ""
-	if status >= 400 {
-		// A refusal status needs the page to prove a filter answered. Reddit
-		// answers 403 to a middlebox-shaped probe while the path is fine, and
-		// treating that as blocked published a working site as unserved.
-		sig = l.readBlockPage(tc, br, status)
-	}
+	// A filter can answer 200 or redirect as well as refuse. Read a bounded
+	// page whenever the response could be one; readBlockPage decides.
+	sig := l.readBlockPage(tc, br, status)
 	return ProbeResult{Handshake: true, Status: status, BlockPage: sig}
 }
 
-// readBlockPage reads a refusal response's body and names the filter whose
-// block page it is, or "" when the page is the site's own. The read is bounded
-// so a slow body cannot hold the cycle.
+// readBlockPage reads a bounded response body and names the filter whose block
+// page it is, or "" when the page is the site's own. It runs for every status,
+// because a filter can serve its page with 200 or a redirect. The read is
+// bounded so a slow body cannot hold the cycle.
 func (l *Learner) readBlockPage(conn net.Conn, br *bufio.Reader, status int) string {
 	_ = conn.SetReadDeadline(time.Now().Add(l.opts.Timeout))
+	location := ""
 	for {
 		header, err := br.ReadString('\n')
 		if err != nil {
@@ -468,6 +466,9 @@ func (l *Learner) readBlockPage(conn net.Conn, br *bufio.Reader, status int) str
 		}
 		if header == "\r\n" || header == "\n" {
 			break
+		}
+		if strings.HasPrefix(strings.ToLower(header), "location:") {
+			location = strings.TrimSpace(header[len("location:"):])
 		}
 	}
 	var b strings.Builder
@@ -482,7 +483,7 @@ func (l *Learner) readBlockPage(conn net.Conn, br *bufio.Reader, status int) str
 		}
 	}
 	body := b.String()
-	return blockpage.Signature(status, blockpage.Title(body), body)
+	return blockpage.SignatureWithLocation(status, blockpage.Title(body), body, location)
 }
 
 // ownerOf returns the exit a prefix set is currently assigned to. Conflicting

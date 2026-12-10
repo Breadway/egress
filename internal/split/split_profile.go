@@ -605,15 +605,15 @@ func mergeFeedDomains(p *Profile, domains []feedDomain, now time.Time) (added, u
 			}
 			continue
 		}
-		p.AddBlocked(domain, EvidenceFeed, now)
-		entry := p.Entries[domain]
-		entry.ServedBy = d.ServedBy
-		entry.Unserved = d.Unserved
-		if d.Contested {
-			entry.Contested = true
+		// A peer's report is a hint. It must not become a local block and
+		// install a route: that is how 141 of 155 school blocks were inherited
+		// from other devices. The local probe decides.
+		created, changed := p.AddHint(domain, d.ServedBy, d.Unserved, d.Contested, now)
+		if created {
+			added++
+		} else if changed {
+			updated++
 		}
-		p.Entries[domain] = entry
-		added++
 	}
 	return added, updated
 }
@@ -677,7 +677,11 @@ const (
 	// returned the filter's own block page. TLS interception with a trusted CA
 	// makes that indistinguishable from the real site by status code alone.
 	EvidenceInterceptPage Evidence = "intercept-page"
-	EvidenceSeed          Evidence = "seed"
+	// EvidenceDNSSinkhole is a blocked probe where the network's own resolver
+	// answered a private or loopback address for the name, which the egress
+	// resolver did not.
+	EvidenceDNSSinkhole Evidence = "dns-sinkhole"
+	EvidenceSeed        Evidence = "seed"
 )
 
 const (
@@ -686,8 +690,31 @@ const (
 	blockedAfterFailures = 2
 	// An allowed verdict expires; the domain is re-probed after this long.
 	allowedTTL = 24 * time.Hour
+	// A local block is a lease, not a permanent label. Strong evidence lasts a
+	// day; a stall is only a hint and expires in minutes; an origin refusal is
+	// short because it says nothing about the network.
+	blockedTTLStrong = 24 * time.Hour
+	blockedTTLStall  = 10 * time.Minute
+	blockedTTLOrigin = time.Hour
+	// A peer's report is a hint, never a local verdict.
+	peerHintTTL = 24 * time.Hour
 	// Bounds on the stored profile.
 	maxProfileEntries = 2000
+)
+
+// Where a verdict came from. Only a local verdict may install a route.
+const (
+	ScopeLocal = "local"
+	ScopePeer  = "peer"
+	ScopeExit  = "exit"
+)
+
+// What a verdict means. A hint never routes; an origin refusal is the site
+// answering, not the network filtering.
+const (
+	KindNetwork = "network"
+	KindOrigin  = "origin"
+	KindHint    = "hint"
 )
 
 // DomainEntry is one row in a network profile.
@@ -698,14 +725,21 @@ type DomainEntry struct {
 	// ServedBy names the exit the exit router is sending this domain through,
 	// and Unserved means every exit it tried refused the site. Both come from
 	// the shared feed; the local page shows them.
-	ServedBy  string      `json:"served_by,omitempty"`
-	Unserved  bool        `json:"unserved,omitempty"`
-	State     DomainState `json:"state"`
-	Evidence  Evidence    `json:"evidence,omitempty"`
-	Failures  int         `json:"failures,omitempty"`
-	LearnedAt time.Time   `json:"learned_at,omitempty"`
-	LastProbe time.Time   `json:"last_probe,omitempty"`
-	LastOK    time.Time   `json:"last_ok,omitempty"`
+	ServedBy string      `json:"served_by,omitempty"`
+	Unserved bool        `json:"unserved,omitempty"`
+	State    DomainState `json:"state"`
+	Evidence Evidence    `json:"evidence,omitempty"`
+	// Scope says where the verdict came from: local, peer or exit. Only a
+	// local verdict installs a route.
+	Scope string `json:"scope,omitempty"`
+	// Kind separates a network filter from an origin refusal or a hint.
+	Kind string `json:"kind,omitempty"`
+	// Expires bounds the verdict. Zero is a legacy entry, migrated on load.
+	Expires   time.Time `json:"expires,omitempty"`
+	Failures  int       `json:"failures,omitempty"`
+	LearnedAt time.Time `json:"learned_at,omitempty"`
+	LastProbe time.Time `json:"last_probe,omitempty"`
+	LastOK    time.Time `json:"last_ok,omitempty"`
 }
 
 // Profile is the learned block list for one network. It is deliberately small
@@ -714,7 +748,35 @@ type DomainEntry struct {
 // check that produced it, so when the check improves, old "allowed" verdicts
 // must be re-probed. Blocked verdicts are kept: they only ever cause an
 // attempt through the relay, which cannot make a working site fail.
-const probeVersion = 4
+const probeVersion = 5
+
+// kindForEvidence maps a local observation to the routing class it justifies.
+func kindForEvidence(e Evidence) string {
+	switch {
+	case e == EvidenceTLSStall || e == EvidenceConnectStall:
+		return KindHint
+	case e == EvidenceIPRejected:
+		return KindOrigin
+	case e == EvidenceFeed || e == EvidenceSeed:
+		return KindHint
+	default:
+		return KindNetwork
+	}
+}
+
+// ttlForEvidence bounds how long one kind of evidence may route traffic.
+func ttlForEvidence(e Evidence) time.Duration {
+	switch {
+	case e == EvidenceTLSStall || e == EvidenceConnectStall:
+		return blockedTTLStall
+	case e == EvidenceIPRejected:
+		return blockedTTLOrigin
+	case e == EvidenceFeed || e == EvidenceSeed:
+		return peerHintTTL
+	default:
+		return blockedTTLStrong
+	}
+}
 
 type Profile struct {
 	Version      int                    `json:"version"`
@@ -862,15 +924,22 @@ func MigrateLegacyProfile(dir, network string, legacy ...string) {
 	}
 }
 
-// State returns the current state, expiring stale allowed verdicts.
+// State returns the current state, expiring stale verdicts. A block is a lease
+// like an allow, so a wrong verdict does not outlive its evidence.
 func (p *Profile) State(domain string, now time.Time) DomainState {
 	entry, ok := p.Entries[core.NormalizeDomain(domain)]
 	if !ok {
 		return StateUnknown
 	}
+	if !entry.Expires.IsZero() && now.After(entry.Expires) {
+		return StateUnknown
+	}
 	if entry.State == StateAllowed && !entry.LastOK.IsZero() && now.Sub(entry.LastOK) > allowedTTL {
 		return StateUnknown
 	}
+	// A hint still routes, but only inside its short lease (the expiry check
+	// above): a TLS stall is often the only signal on a filtered network, and
+	// a peer report is never a block because AddHint stores StateUnknown.
 	return entry.State
 }
 
@@ -897,6 +966,9 @@ func (p *Profile) RecordProbe(domain string, evidence Evidence, blocked bool, no
 		entry.Evidence = EvidenceNone
 		entry.Failures = 0
 		entry.LastOK = now
+		entry.Scope = ScopeLocal
+		entry.Kind = ""
+		entry.Expires = time.Time{}
 		p.Entries[domain] = entry
 		p.Updated = now
 		return
@@ -908,6 +980,9 @@ func (p *Profile) RecordProbe(domain string, evidence Evidence, blocked bool, no
 		}
 		entry.State = StateBlocked
 		entry.Evidence = evidence
+		entry.Scope = ScopeLocal
+		entry.Kind = kindForEvidence(evidence)
+		entry.Expires = now.Add(ttlForEvidence(evidence))
 	}
 	p.Entries[domain] = entry
 	p.Updated = now
@@ -925,11 +1000,61 @@ func (p *Profile) AddBlocked(domain string, evidence Evidence, now time.Time) {
 	entry.State = StateBlocked
 	entry.Evidence = evidence
 	entry.Failures = blockedAfterFailures
+	entry.Scope = ScopeLocal
+	entry.Kind = kindForEvidence(evidence)
+	entry.Expires = now.Add(ttlForEvidence(evidence))
 	if entry.LearnedAt.IsZero() {
 		entry.LearnedAt = now
 	}
 	p.Entries[domain] = entry
 	p.Updated = now
+}
+
+// AddHint records what peers or the router report without making it a local
+// verdict. It never installs a route; only a local probe or an override does.
+// It reports whether the hint was new and whether the stored fields changed.
+func (p *Profile) AddHint(domain, servedBy string, unserved, contested bool, now time.Time) (created, changed bool) {
+	domain = core.NormalizeDomain(domain)
+	if domain == "" {
+		return false, false
+	}
+	if p.Entries == nil {
+		p.Entries = map[string]DomainEntry{}
+	}
+	entry, ok := p.Entries[domain]
+	if ok && entry.State == StateBlocked && (entry.Expires.IsZero() || now.Before(entry.Expires)) {
+		changed = entry.ServedBy != servedBy || entry.Unserved != unserved || (contested && !entry.Contested)
+		entry.ServedBy = servedBy
+		entry.Unserved = unserved
+		entry.Contested = entry.Contested || contested
+		p.Entries[domain] = entry
+		return false, changed
+	}
+	if ok && entry.State == StateAllowed {
+		// A local allow outranks a peer report; keep the display fields fresh.
+		changed = entry.ServedBy != servedBy || entry.Unserved != unserved
+		entry.ServedBy = servedBy
+		entry.Unserved = unserved
+		p.Entries[domain] = entry
+		return false, changed
+	}
+	if !ok && len(p.Entries) >= maxProfileEntries {
+		return false, false
+	}
+	changed = !ok || entry.ServedBy != servedBy || entry.Unserved != unserved || (contested && !entry.Contested)
+	entry.State = StateUnknown
+	entry.Evidence = EvidenceFeed
+	entry.Scope = ScopePeer
+	entry.Kind = KindHint
+	entry.Expires = now.Add(peerHintTTL)
+	entry.ServedBy = servedBy
+	entry.Unserved = unserved
+	entry.Contested = contested
+	// LastProbe is deliberately left alone: a feed poll is not an observation,
+	// and renewing it would keep the domain from being verified.
+	p.Entries[domain] = entry
+	p.Updated = now
+	return !ok, changed
 }
 
 // AddAllowed records a domain as reachable without a full probe. It is used
@@ -944,6 +1069,10 @@ func (p *Profile) AddAllowed(domain string, evidence Evidence, now time.Time) {
 	entry.State = StateAllowed
 	entry.Evidence = evidence
 	entry.Failures = 0
+	entry.Scope = ScopeLocal
+	entry.Kind = ""
+	entry.Expires = time.Time{}
+	entry.LastOK = now
 	if entry.LearnedAt.IsZero() {
 		entry.LearnedAt = now
 	}
@@ -954,8 +1083,8 @@ func (p *Profile) AddAllowed(domain string, evidence Evidence, now time.Time) {
 // BlockedDomains returns the domains currently routed into the tunnel.
 func (p *Profile) BlockedDomains(now time.Time) []string {
 	var out []string
-	for domain, entry := range p.Entries {
-		if entry.State == StateBlocked {
+	for domain := range p.Entries {
+		if p.State(domain, now) == StateBlocked {
 			out = append(out, domain)
 		}
 	}
@@ -1035,12 +1164,36 @@ func LoadProfile(path, network string) (*Profile, error) {
 		p.Network = network
 	}
 	if p.ProbeVersion < probeVersion {
-		// The stored verdicts came from an older check. Re-probing an allowed
-		// verdict costs one request; keeping a wrong one hides a block for a
-		// day, which is exactly how a blocked site ended up dialled directly.
+		// The stored verdicts came from an older check. Allowed ones are
+		// re-probed. Blocked ones become leases: a peer or seed report is only
+		// a hint, and a local block keeps a bounded life instead of forever.
+		now := time.Now()
 		for domain, entry := range p.Entries {
-			if entry.State != StateBlocked {
+			switch {
+			case entry.State != StateBlocked:
 				delete(p.Entries, domain)
+			case entry.Scope == ScopePeer || entry.Evidence == EvidenceFeed || entry.Evidence == EvidenceSeed:
+				entry.State = StateUnknown
+				entry.Scope = ScopePeer
+				entry.Kind = KindHint
+				entry.Expires = now.Add(peerHintTTL)
+				p.Entries[domain] = entry
+			default:
+				entry.Scope = ScopeLocal
+				if entry.Expires.IsZero() {
+					// The lease starts from when the verdict was actually
+					// observed, so a restart cannot renew an old block.
+					observed := entry.LearnedAt
+					if entry.LastProbe.After(observed) {
+						observed = entry.LastProbe
+					}
+					if observed.IsZero() {
+						observed = now
+					}
+					entry.Kind = kindForEvidence(entry.Evidence)
+					entry.Expires = observed.Add(ttlForEvidence(entry.Evidence))
+				}
+				p.Entries[domain] = entry
 			}
 		}
 		p.ProbeVersion = probeVersion

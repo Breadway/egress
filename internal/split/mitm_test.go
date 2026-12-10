@@ -153,8 +153,8 @@ func TestForwardMITMRetriesBlockPage(t *testing.T) {
 	}
 	p.SetInterceptor(ca)
 	var blockedHost, blockedEvidence string
-	p.SetBlockCallback(func(host, evidence string) {
-		blockedHost, blockedEvidence = host, evidence
+	p.SetBlockCallback(func(obs BlockObservation) {
+		blockedHost, blockedEvidence = obs.Host, obs.Evidence
 	})
 
 	req := &http.Request{
@@ -196,5 +196,55 @@ func TestForwardMITMRetriesBlockPage(t *testing.T) {
 	}
 	if blockedHost != "example.com" || blockedEvidence == "" {
 		t.Fatalf("block callback = %q %q, want the host and evidence", blockedHost, blockedEvidence)
+	}
+}
+
+// An empty POST can still have a side effect, so only idempotent methods are
+// replayed after a block page.
+func TestRetrySafeOnlyForIdempotentMethods(t *testing.T) {
+	cases := []struct {
+		method string
+		body   []byte
+		want   bool
+	}{
+		{"GET", nil, true},
+		{"HEAD", []byte("x"), true},
+		{"OPTIONS", nil, true},
+		{"POST", nil, false},
+		{"PATCH", nil, false},
+		{"DELETE", nil, false},
+		{"PUT", []byte("x"), false},
+	}
+	for _, tc := range cases {
+		req, _ := http.NewRequest(tc.method, "https://example.com/", nil)
+		if got := retrySafe(req, tc.body); got != tc.want {
+			t.Errorf("%s body=%d: %v, want %v", tc.method, len(tc.body), got, tc.want)
+		}
+	}
+}
+
+func TestPathBlockCacheIsBoundedAndExpires(t *testing.T) {
+	p := &Proxy{pathBlocks: map[string]time.Time{}}
+	p.recordPathBlock("example.com", "/blocked")
+	if !p.pathIsBlocked("example.com", "/blocked") {
+		t.Fatal("recorded path not blocked")
+	}
+	if p.pathIsBlocked("example.com", "/other") {
+		t.Fatal("other path blocked")
+	}
+	p.mu.Lock()
+	p.pathBlocks[pathKey("example.com", "/blocked")] = time.Now().Add(-time.Second)
+	p.mu.Unlock()
+	if p.pathIsBlocked("example.com", "/blocked") {
+		t.Fatal("expired path still blocked")
+	}
+	for i := 0; i < maxPathBlocks+10; i++ {
+		p.recordPathBlock("h", fmt.Sprintf("/%d", i))
+	}
+	p.mu.Lock()
+	n := len(p.pathBlocks)
+	p.mu.Unlock()
+	if n > maxPathBlocks {
+		t.Fatalf("cache grew to %d, want at most %d", n, maxPathBlocks)
 	}
 }

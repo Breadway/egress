@@ -69,7 +69,11 @@ func SignatureWithLocation(status int, title, body, location string) string {
 			return sig.name
 		}
 	}
-	if status >= 400 {
+	// A refusal status plus a vendor name is a block page. Other 4xx/5xx
+	// statuses are not: a Fortinet maintenance page is not a filter, and a
+	// 404 on a vendor's own site must not be routed.
+	switch status {
+	case 403, 429, 451:
 		for _, sig := range vendors {
 			if strings.Contains(lower, sig.marker) {
 				return sig.name

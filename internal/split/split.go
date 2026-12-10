@@ -61,7 +61,22 @@ type Controller struct {
 	// shareReports controls outbound learning only. The feed is still read, so
 	// a device that stops sharing keeps receiving the circle's blocks.
 	shareReports atomic.Bool
+	// generation changes with the network, so a probe that finishes after the
+	// switch does not write the old network's verdict into the new profile.
+	generation atomic.Uint64
+	// gateway is the network's own resolver, compared with the egress answer
+	// so a DNS sinkhole can be named as evidence.
+	gateway string
+	// retries counts user-driven retries, the denominator for the
+	// false-positive rate.
+	retries atomic.Int64
 }
+
+// SetGateway records the network's resolver for the sinkhole comparison.
+func (c *Controller) SetGateway(gateway string) { c.gateway = gateway }
+
+// Retries is the number of user retries since this process started.
+func (c *Controller) Retries() int64 { return c.retries.Load() }
 
 func NewController(network, iface string, routes *RouteManager, logger *log.Logger) *Controller {
 	c := &Controller{
@@ -169,6 +184,7 @@ func (c *Controller) SetNetwork(network, iface string) {
 	c.load(network)
 	c.probing = map[string]bool{}
 	c.blockedIPs = map[string][]string{}
+	c.generation.Add(1)
 	reporter := c.reporter
 	c.mu.Unlock()
 	reporter.SetNetwork(network)
@@ -357,21 +373,28 @@ func (c *Controller) MarkBlocked(host, evidence string) {
 	if evidence == "" {
 		evidence = string(EvidenceInterceptPage)
 	}
-	now := time.Now()
 	c.mu.Lock()
-	c.profile.AddBlocked(host, Evidence(evidence), now)
-	c.saveLocked()
+	gen := c.generation.Load()
 	resolve := c.resolve
 	c.mu.Unlock()
-
 	if resolve == nil {
 		resolve = core.LookupHost
 	}
+	// Resolve before committing: a route to an address the network will not
+	// carry is worse than no route, and a network switch in between must not
+	// leave the old network's block behind.
 	ips, err := resolve(context.Background(), host)
 	if err != nil || len(ips) == 0 {
 		return
 	}
+	now := time.Now()
 	c.mu.Lock()
+	if c.generation.Load() != gen {
+		c.mu.Unlock()
+		return
+	}
+	c.profile.AddBlocked(host, Evidence(evidence), now)
+	c.saveLocked()
 	c.trackIPsLocked(host, ips)
 	c.mu.Unlock()
 	if c.routes != nil {
@@ -422,6 +445,7 @@ func (c *Controller) Retry(domain string) bool {
 	if !known {
 		return false
 	}
+	c.retries.Add(1)
 	c.startProbe(domain, 0)
 	return true
 }
@@ -434,23 +458,55 @@ func (c *Controller) Observe(domain string) {
 }
 
 func (c *Controller) probe(domain string) {
+	// Snapshot the network before the probe starts: a switch during the probe
+	// must discard the answer, and the answer must not be attributed to the
+	// network that replaced it.
+	c.mu.Lock()
+	gen := c.generation.Load()
+	iface := c.iface
+	tunnelDev := c.tunnelDev
+	c.mu.Unlock()
 	c.sem <- struct{}{}
 	opts := ProbeOptions{
-		Interface: c.iface,
+		Interface: iface,
 		Timeout:   ProbeTimeout,
 		Resolve:   core.LookupHost,
 	}
-	if c.tunnelDev != "" {
-		dev := c.tunnelDev
+	if tunnelDev != "" {
+		dev := tunnelDev
 		opts.TunnelStatus = func(ctx context.Context, domain string) (int, error) {
 			return tunnelStatus(ctx, domain, dev)
 		}
 	}
 	res := ProbeConfirmed(context.Background(), domain, opts)
 	<-c.sem
+	if c.generation.Load() != gen {
+		// The network changed while the probe ran. Its answer belongs to the
+		// old profile. SetNetwork already cleared the probing map, so there is
+		// nothing to delete here, and deleting would clear the new network's
+		// marker for the same domain.
+		return
+	}
+	if res.State == StateBlocked {
+		if reason := c.sinkholeHint(context.Background(), domain, parseProbeIPs(res.IPs)); reason != "" {
+			// Only an already strong verdict is promoted. A private answer from
+			// the startup gateway is not proof on its own: it can be a captive
+			// portal, a split-horizon resolver, or a stale gateway after a roam.
+			if strongBlockEvidence(res.Evidence) {
+				res.Evidence = EvidenceDNSSinkhole
+			}
+			log.Printf("split: %s looks DNS-sinkholed: %s", domain, reason)
+		}
+	}
 
 	now := time.Now()
 	c.mu.Lock()
+	if c.generation.Load() != gen {
+		// A roam during the DNS comparison above must not write this result
+		// into the new network's profile.
+		c.mu.Unlock()
+		return
+	}
 	before := c.profile.State(domain, now)
 	if recordProbeOutcome(c.profile, domain, res, now) {
 		c.saveLocked()
@@ -462,7 +518,21 @@ func (c *Controller) probe(domain string) {
 		c.trackIPsLocked(domain, parseProbeIPs(res.IPs))
 	}
 	if allowedNow && before == StateBlocked {
-		remove = c.blockedIPs[domain]
+		// Release only the addresses no other blocked domain still owns.
+		owned := map[string]bool{}
+		for other, ips := range c.blockedIPs {
+			if other == domain || !c.ownsRouteLocked(other, now) {
+				continue
+			}
+			for _, ip := range ips {
+				owned[ip] = true
+			}
+		}
+		for _, ip := range c.blockedIPs[domain] {
+			if !owned[ip] {
+				remove = append(remove, ip)
+			}
+		}
 		delete(c.blockedIPs, domain)
 	}
 	delete(c.probing, domain)
@@ -493,7 +563,7 @@ func (c *Controller) probe(domain string) {
 // something acting on the path.
 func strongBlockEvidence(e Evidence) bool {
 	switch e {
-	case EvidenceIPRejected, EvidenceCertSubstitution, EvidenceFeed:
+	case EvidenceIPRejected, EvidenceCertSubstitution, EvidenceFeed, EvidenceDNSSinkhole:
 		return true
 	}
 	return strings.HasPrefix(string(e), string(EvidenceInterceptPage))
@@ -583,11 +653,116 @@ func (c *Controller) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-clean.C:
-			c.routes.Cleanup(time.Now())
+			now := time.Now()
+			c.routes.Cleanup(now)
+			c.ReconcileRoutes(now)
 		case <-sweep.C:
 			c.Sweep()
 		}
 	}
+}
+
+// ownsRouteLocked reports whether a domain may keep its host routes: a live
+// block verdict, or a forced block override, which has no probe verdict. The
+// caller holds c.mu.
+func (c *Controller) ownsRouteLocked(domain string, now time.Time) bool {
+	if c.profile.State(domain, now) == StateBlocked {
+		return true
+	}
+	forced, ok := c.overrides.Forced(domain)
+	return ok && forced == StateBlocked
+}
+
+// ReconcileRoutes drops host routes whose verdict has expired or changed. An
+// address stays while any other blocked domain still owns it, so removing one
+// domain's verdict never breaks another's route.
+func (c *Controller) ReconcileRoutes(now time.Time) {
+	if c.routes == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.profile == nil {
+		c.mu.Unlock()
+		return
+	}
+	owners := map[string]int{}
+	for domain, ips := range c.blockedIPs {
+		if !c.ownsRouteLocked(domain, now) {
+			delete(c.blockedIPs, domain)
+			continue
+		}
+		for _, ip := range ips {
+			owners[ip]++
+		}
+	}
+	c.mu.Unlock()
+	for _, ip := range c.routes.Prefixes() {
+		if owners[ip] == 0 {
+			c.routes.Remove([]string{ip})
+		}
+	}
+}
+
+// sinkholeHint compares the network's own resolver with the address the
+// authenticated resolver returned. Only a private or loopback answer is named:
+// a CDN or split-horizon difference is normal.
+func (c *Controller) sinkholeHint(ctx context.Context, domain string, trusted []net.IP) string {
+	if c.gateway == "" || len(trusted) == 0 {
+		return ""
+	}
+	gatewayIPs, err := lookupAt(ctx, c.gateway, domain)
+	if err != nil || len(gatewayIPs) == 0 {
+		return ""
+	}
+	if !suspiciousDNSAnswer(gatewayIPs) {
+		return ""
+	}
+	return "gateway " + c.gateway + " answered " + joinIPs(gatewayIPs) + " while egress answered " + joinIPs(trusted)
+}
+
+// lookupAt asks one specific resolver, so a comparison records which server
+// answered instead of trusting whichever one the system happens to use.
+func lookupAt(ctx context.Context, server, domain string) ([]net.IP, error) {
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "udp", net.JoinHostPort(server, "53"))
+		},
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	addrs, err := resolver.LookupIPAddr(lookupCtx, domain)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if a.IP.To4() != nil {
+			out = append(out, a.IP)
+		}
+	}
+	return out, nil
+}
+
+// suspiciousDNSAnswer names the answers that can only be a sinkhole: a private,
+// loopback, link-local or unspecified address for a public name. A merely
+// different public address is not enough, because CDNs and split-horizon
+// resolvers differ legitimately.
+func suspiciousDNSAnswer(ips []net.IP) bool {
+	for _, ip := range ips {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
+			return true
+		}
+	}
+	return false
+}
+
+func joinIPs(ips []net.IP) string {
+	parts := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		parts = append(parts, ip.String())
+	}
+	return strings.Join(parts, ",")
 }
 
 func (c *Controller) trackIPsLocked(domain string, ips []net.IP) {
@@ -687,6 +862,11 @@ type DomainStatus struct {
 	ServedBy  string
 	Unserved  bool
 	LastProbe time.Time
+	// Scope says whether this is a local verdict or a peer hint, and Expires
+	// bounds it, so the app can show "blocked here" or "reported by peers"
+	// instead of one ambiguous label.
+	Scope   string
+	Expires time.Time
 }
 
 // StatusSnapshot returns the blocked set for the local page.
@@ -694,8 +874,11 @@ func (c *Controller) StatusSnapshot() (network string, domains []DomainStatus) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	network = c.network
+	now := time.Now()
 	for name, entry := range c.profile.Entries {
-		if entry.State != StateBlocked {
+		// Show the effective verdict, not a raw row: an expired lease or a
+		// non-routing hint is not a block.
+		if c.profile.State(name, now) != StateBlocked {
 			continue
 		}
 		domains = append(domains, DomainStatus{
@@ -704,6 +887,8 @@ func (c *Controller) StatusSnapshot() (network string, domains []DomainStatus) {
 			ServedBy:  entry.ServedBy,
 			Unserved:  entry.Unserved,
 			LastProbe: entry.LastProbe,
+			Scope:     entry.Scope,
+			Expires:   entry.Expires,
 		})
 	}
 	sort.Slice(domains, func(i, j int) bool { return domains[i].Name < domains[j].Name })
@@ -728,10 +913,22 @@ func (c *Controller) resolveConflicts(domains []feedDomain) {
 		go func(domain string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
+			gen := c.generation.Load()
 			res := ProbeConfirmed(ctx, domain, ProbeOptions{Interface: c.iface, Timeout: ProbeTimeout})
-			answer := "allowed"
-			if res.State == StateBlocked {
+			if c.generation.Load() != gen {
+				return
+			}
+			answer := ""
+			switch {
+			case res.State == StateBlocked:
 				answer = "blocked"
+			case res.State == StateAllowed && !res.Transient && !res.Weak:
+				answer = "allowed"
+			}
+			if answer == "" {
+				// Inconclusive: leave the domain contested rather than
+				// publishing an answer the probe did not prove.
+				return
 			}
 			evidence := string(res.Evidence)
 			if evidence == "" {
@@ -755,10 +952,21 @@ func (c *Controller) refreshSites(due []feedDomain) {
 		go func(domain string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
+			gen := c.generation.Load()
 			res := ProbeConfirmed(ctx, domain, ProbeOptions{Interface: c.iface, Timeout: ProbeTimeout})
-			state := "allowed"
-			if res.State == StateBlocked {
+			if c.generation.Load() != gen {
+				return
+			}
+			state := ""
+			switch {
+			case res.State == StateBlocked:
 				state = "blocked"
+			case res.State == StateAllowed && !res.Transient && !res.Weak:
+				state = "allowed"
+			}
+			if state == "" {
+				// An inconclusive refresh proves nothing; keep the entry.
+				return
 			}
 			evidence := string(res.Evidence)
 			if evidence == "" {
@@ -767,8 +975,8 @@ func (c *Controller) refreshSites(due []feedDomain) {
 			if c.shareReports.Load() {
 				c.reporter.ReportObservation(ctx, domain, state, evidence, false)
 			}
-			// A refresh that comes back allowed is real evidence: record it
-			// locally so this device stops routing the domain.
+			// A definitive refresh is real evidence: record it locally so this
+			// device stops routing an allowed domain, or blocks a refused one.
 			now := time.Now()
 			c.mu.Lock()
 			if recordProbeOutcome(c.profile, domain, res, now) {

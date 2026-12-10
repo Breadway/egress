@@ -200,7 +200,12 @@ func TestClassifyProbeErrors(t *testing.T) {
 		want DomainState
 		ev   Evidence
 	}{
-		{"cert", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, StateBlocked, EvidenceCertSubstitution},
+		// An untrusted CA can be a captive portal, so it is a hint, not a block.
+		{"unknown authority", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, StateUnknown, EvidenceTLSStall},
+		// A certificate for another name is interception.
+		{"hostname mismatch", &tls.CertificateVerificationError{Err: x509.HostnameError{Host: "example.com"}}, StateBlocked, EvidenceCertSubstitution},
+		// An expired certificate or a bad clock is not proof of a filter.
+		{"expired", &tls.CertificateVerificationError{Err: x509.CertificateInvalidError{Reason: x509.Expired}}, StateUnknown, EvidenceTLSStall},
 		{"reset", syscall.ECONNRESET, StateBlocked, EvidenceTLSStall},
 		{"deadline", os.ErrDeadlineExceeded, StateBlocked, EvidenceTLSStall},
 		{"other", errors.New("boom"), StateUnknown, EvidenceNone},
@@ -494,11 +499,14 @@ func TestMergeFeedDomains(t *testing.T) {
 	if added != 1 {
 		t.Fatalf("added %d, want 1", added)
 	}
-	if p.State("discord.com", now) != StateBlocked {
-		t.Fatal("feed domain not blocked")
+	if p.State("discord.com", now) != StateUnknown {
+		t.Fatal("a peer report must stay a hint, not a block")
 	}
-	if p.Entries["discord.com"].Evidence != EvidenceFeed {
-		t.Fatalf("evidence: %q", p.Entries["discord.com"].Evidence)
+	if entry := p.Entries["discord.com"]; entry.Scope != ScopePeer || entry.Evidence != EvidenceFeed {
+		t.Fatalf("hint entry: %+v", entry)
+	}
+	if p.State("poki.com", now) != StateBlocked {
+		t.Fatal("a local block must survive the feed")
 	}
 	if again, updated := mergeFeedDomains(p, []feedDomain{{Domain: "discord.com"}}, now); again != 0 || updated != 0 {
 		t.Fatal("merge must be idempotent")
@@ -520,8 +528,146 @@ func TestMergeFeedCarriesExitState(t *testing.T) {
 	if !entry.Unserved || entry.ServedBy != "" {
 		t.Fatalf("entry kept stale exit state: %+v", entry)
 	}
-	if got := p.Entries["reddit.com"].Evidence; got != EvidenceFeed {
-		t.Fatalf("evidence %q", got)
+	entry = p.Entries["reddit.com"]
+	if entry.Evidence != EvidenceFeed || entry.Scope != ScopePeer {
+		t.Fatalf("hint entry: %+v", entry)
+	}
+	if p.State("reddit.com", now) != StateUnknown {
+		t.Fatal("a peer hint must not block")
+	}
+}
+
+// A peer report must never enter the routed set.
+func TestPeerHintDoesNotRoute(t *testing.T) {
+	now := time.Now()
+	p := NewProfile("net")
+	mergeFeedDomains(p, []feedDomain{{Domain: "example.com"}}, now)
+	if p.State("example.com", now) != StateUnknown {
+		t.Fatal("hint became a verdict")
+	}
+	if got := p.BlockedDomains(now); len(got) != 0 {
+		t.Fatalf("blocked = %v, want none", got)
+	}
+}
+
+// A block is a lease: a stall expires in minutes, strong evidence in a day,
+// and neither outlives its evidence.
+func TestBlockVerdictExpires(t *testing.T) {
+	now := time.Now()
+	p := NewProfile("net")
+	p.AddBlocked("stall.example", EvidenceTLSStall, now)
+	p.AddBlocked("filter.example", EvidenceInterceptPage, now)
+	if p.State("stall.example", now) != StateBlocked {
+		t.Fatal("fresh stall should block")
+	}
+	if p.State("stall.example", now.Add(blockedTTLStall+time.Minute)) != StateUnknown {
+		t.Fatal("stall block outlived its lease")
+	}
+	if p.State("filter.example", now.Add(blockedTTLStrong-time.Hour)) != StateBlocked {
+		t.Fatal("strong block expired early")
+	}
+	if p.State("filter.example", now.Add(blockedTTLStrong+time.Minute)) != StateUnknown {
+		t.Fatal("strong block did not expire")
+	}
+	if got := p.BlockedDomains(now.Add(blockedTTLStrong + time.Minute)); len(got) != 0 {
+		t.Fatalf("blocked = %v, want none", got)
+	}
+}
+
+// A profile written by the old detector keeps its local blocks but demotes
+// feed-derived ones to hints.
+func TestLoadProfileMigratesFeedBlocksToHints(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "split-net.json")
+	legacy := `{"version":1,"probe_version":4,"network":"net","entries":{` +
+		`"peer.example":{"state":"blocked","evidence":"feed","served_by":"hestia"},` +
+		`"local.example":{"state":"blocked","evidence":"intercept-page:fortigate"}}}`
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := LoadProfile(path, "net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.State("peer.example", time.Now()) != StateUnknown {
+		t.Fatal("legacy feed block must migrate to a hint")
+	}
+	if p.Entries["peer.example"].ServedBy != "hestia" {
+		t.Fatal("hint lost the exit")
+	}
+	if p.State("local.example", time.Now()) != StateBlocked {
+		t.Fatal("local block must survive migration")
+	}
+	if p.ProbeVersion != probeVersion {
+		t.Fatalf("probe version %d, want %d", p.ProbeVersion, probeVersion)
+	}
+}
+
+// An expired verdict loses its route, but a shared address stays while another
+// blocked domain still owns it.
+func TestReconcileRoutesKeepsSharedAndDropsExpired(t *testing.T) {
+	now := time.Now()
+	p := NewProfile("net")
+	p.AddBlocked("a.example", EvidenceInterceptPage, now)
+	p.AddBlocked("b.example", EvidenceInterceptPage, now)
+	p.AddBlocked("c.example", EvidenceInterceptPage, now)
+	p.Entries["d.example"] = DomainEntry{State: StateBlocked, Expires: now.Add(-time.Hour)}
+
+	rm := NewRouteManager("wg0", log.New(io.Discard, "", 0))
+	var deleted []string
+	rm.run = func(args ...string) error {
+		if len(args) >= 2 && args[0] == "del" {
+			deleted = append(deleted, args[1])
+		}
+		return nil
+	}
+	for _, ip := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"} {
+		rm.routes[ip] = now.Add(time.Hour)
+		rm.order = append(rm.order, ip)
+	}
+	c := &Controller{
+		profile: p,
+		path:    filepath.Join(t.TempDir(), "p.json"),
+		routes:  rm,
+		log:     log.New(io.Discard, "", 0),
+		blockedIPs: map[string][]string{
+			"a.example": {"10.0.0.1"},
+			"b.example": {"10.0.0.1"},
+			"c.example": {"10.0.0.2"},
+			"d.example": {"10.0.0.3"},
+		},
+	}
+	c.ReconcileRoutes(now)
+	if len(deleted) != 1 || deleted[0] != "10.0.0.3" {
+		t.Fatalf("deleted = %v, want only the expired owner's address", deleted)
+	}
+	if _, ok := c.blockedIPs["d.example"]; ok {
+		t.Fatal("expired domain kept its tracked addresses")
+	}
+	if _, ok := c.blockedIPs["a.example"]; !ok {
+		t.Fatal("shared address lost its owner")
+	}
+}
+
+// Only an answer that cannot be legitimate counts as a sinkhole. A CDN or a
+// split-horizon resolver returning another public address does not.
+func TestSuspiciousDNSAnswer(t *testing.T) {
+	cases := []struct {
+		name string
+		ips  []net.IP
+		want bool
+	}{
+		{"private", []net.IP{net.ParseIP("10.0.0.1")}, true},
+		{"loopback", []net.IP{net.ParseIP("127.0.0.1")}, true},
+		{"link local", []net.IP{net.ParseIP("169.254.1.1")}, true},
+		{"public cdn", []net.IP{net.ParseIP("104.21.2.117")}, false},
+		{"several public", []net.IP{net.ParseIP("104.21.2.117"), net.ParseIP("172.67.129.35")}, false},
+		{"empty", nil, false},
+	}
+	for _, tc := range cases {
+		if got := suspiciousDNSAnswer(tc.ips); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

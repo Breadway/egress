@@ -77,8 +77,10 @@ func startLinuxIntercept(ctx context.Context, splitter *split.Controller, networ
 	// direct dial is the tunnel path once MarkBlocked has added the route.
 	proxy.SetTunnelUp(func() bool { return newPlatform().TunnelUp() })
 	proxy.SetInterceptor(interceptor)
-	proxy.SetBlockCallback(func(host, evidence string) {
-		splitter.MarkBlocked(host, evidence)
+	proxy.SetBlockCallback(func(obs split.BlockObservation) {
+		// The path stays in the proxy. Only the host and its evidence reach
+		// the controller and the routing table.
+		splitter.MarkBlocked(obs.Host, obs.Evidence)
 	})
 	go func() {
 		if err := proxy.Serve(ctx); err != nil && ctx.Err() == nil {

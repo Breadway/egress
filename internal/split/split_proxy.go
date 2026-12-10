@@ -197,11 +197,19 @@ func ProbeDomain(ctx context.Context, domain string, opts ProbeOptions) ProbeRes
 			res.Err = one.Err
 		}
 	}
+	// Every path out carries the addresses that were tried, so a caller that
+	// routes or compares DNS does not have to resolve the name again.
+	withIPs := func(one ProbeResult) ProbeResult {
+		if len(one.IPs) == 0 {
+			one.IPs = res.IPs
+		}
+		return one
+	}
 	if blocked != nil {
-		return *blocked
+		return withIPs(*blocked)
 	}
 	if weak != nil {
-		return *weak
+		return withIPs(*weak)
 	}
 	res.Transient = true
 	if res.Err == nil {
@@ -422,8 +430,23 @@ func classifyTLSError(err error) (DomainState, Evidence) {
 	if err == nil {
 		return StateUnknown, EvidenceNone
 	}
-	if isCertError(err) {
+	// A certificate for a different name is interception. An expired
+	// certificate, a bad clock or an untrusted CA is not proof of a filter:
+	// captive portals and misconfigured sites look the same. Those stay hints.
+	var hostname x509.HostnameError
+	if errors.As(err, &hostname) {
 		return StateBlocked, EvidenceCertSubstitution
+	}
+	var invalid x509.CertificateInvalidError
+	if errors.As(err, &invalid) {
+		if invalid.Reason == x509.Expired {
+			return StateUnknown, EvidenceTLSStall
+		}
+		return StateBlocked, EvidenceCertSubstitution
+	}
+	var unknown x509.UnknownAuthorityError
+	if errors.As(err, &unknown) {
+		return StateUnknown, EvidenceTLSStall
 	}
 	if isTimeout(err) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return StateBlocked, EvidenceTLSStall
@@ -480,14 +503,22 @@ type Proxy struct {
 	upstreamRoots *x509.CertPool
 	// blockFn lets the supervisor add the host's routes before the retry, so
 	// a blocked host on Linux actually leaves through the tunnel.
-	blockFn func(host, evidence string)
+	blockFn func(BlockObservation)
 	// warnedNoCreds keeps a credential-less install from logging the same
 	// skipped relay on every connection.
 	warnedNoCreds bool
+	// demoted counts blocks a working direct path overturned, the numerator
+	// of the false-positive rate.
+	demoted atomic.Int64
 	// routed remembers hosts whose routes were already requested, so a request
 	// to a persisted blocked host still gets its route without a lookup per
 	// connection.
 	routed map[string]bool
+	// pathBlocks is a bounded, short-lived memory of blocked paths. It stops
+	// the proxy from retrying a path that already proved blocked. It is never
+	// written to the profile or the log.
+	pathBlocks map[string]time.Time
+	pathOrder  []string
 
 	probe     func(context.Context, string, ProbeOptions) ProbeResult
 	dial      func(context.Context, string, string) (net.Conn, error)
@@ -513,6 +544,7 @@ func NewProxy(network, dir, listen, relay, user, pass string, logger *log.Logger
 		network:    network,
 		log:        logger,
 		routed:     map[string]bool{},
+		pathBlocks: map[string]time.Time{},
 	}
 	p.dir = dir
 	p.path = ProfilePathIn(dir, network)
@@ -616,14 +648,25 @@ func (p *Proxy) noteRelayFallback(host string) {
 	host = core.NormalizeDomain(host)
 	now := time.Now()
 	p.mu.Lock()
+	changed := false
 	if _, ok := p.profile.Entries[host]; ok {
 		p.profile.AddAllowed(host, EvidenceFeed, now)
 		if err := p.profile.Save(p.path); err != nil {
 			p.log.Printf("proxy: save profile: %v", err)
 		}
+		changed = true
 	}
 	p.mu.Unlock()
+	if changed {
+		// A block the direct path disproves is a false positive. Count it so
+		// the rate is measurable instead of anecdotal.
+		n := p.demoted.Add(1)
+		p.log.Printf("proxy: direct path worked for %s; demoted the block (%d total)", host, n)
+	}
 }
+
+// Demoted counts blocks a working direct path overturned.
+func (p *Proxy) Demoted() int64 { return p.demoted.Load() }
 
 // Network is the local profile key, for display.
 func (p *Proxy) Network() string { return p.network }
@@ -743,7 +786,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	// A host that is already known-blocked goes straight to the exit. An
 	// allowed or unknown host is intercepted so a path or category block on
 	// the actual URL can be seen.
-	if port == "443" && mode != StateBlocked && p.interceptorFor() != nil {
+	if port == "443" && mode != StateBlocked && p.interceptorFor() != nil && !p.overrides.Allowed(host) {
 		p.serveMITM(w, r, host, r.Host)
 		return
 	}
@@ -803,7 +846,7 @@ func (p *Proxy) decide(ctx context.Context, host string) DomainState {
 	host = core.NormalizeDomain(host)
 	if state, ok := p.overrides.Forced(host); ok {
 		if state == StateBlocked {
-			p.ensureBlockedRoute(host, string(EvidenceFeed))
+			p.ensureBlockedRoute(BlockObservation{Host: host, Evidence: string(EvidenceFeed)})
 		}
 		return state
 	}
@@ -814,7 +857,7 @@ func (p *Proxy) decide(ctx context.Context, host string) DomainState {
 	p.mu.Unlock()
 	if state != StateUnknown {
 		if state == StateBlocked {
-			p.ensureBlockedRoute(host, string(entry.Evidence))
+			p.ensureBlockedRoute(BlockObservation{Host: host, Evidence: string(entry.Evidence)})
 		}
 		return state
 	}
@@ -832,7 +875,7 @@ func (p *Proxy) decide(ctx context.Context, host string) DomainState {
 	p.mu.Unlock()
 
 	if res.State == StateBlocked {
-		p.ensureBlockedRoute(host, string(res.Evidence))
+		p.ensureBlockedRoute(BlockObservation{Host: host, Evidence: string(res.Evidence)})
 		return StateBlocked
 	}
 	return StateAllowed
