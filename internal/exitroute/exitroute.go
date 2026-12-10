@@ -196,22 +196,15 @@ type ProbeResult struct {
 	Err       error
 }
 
-// Works reports whether the path reaches the site. A site may close the
-// connection after the handshake, as file-only CDN hosts do for "/", and that
-// still means the path works. A refusal is a failed handshake (an SNI filter,
-// a stall) or an explicit block.
+// Works reports whether the path reaches the site. A filter's block page is a
+// refusal at any status, including 200 and a redirect. Otherwise a completed
+// handshake is enough: a site may close after it, and an application-level 403
+// still means the request reached the site.
 func (r ProbeResult) Works() bool {
-	if !r.Handshake {
+	if r.BlockPage != "" {
 		return false
 	}
-	switch r.Status {
-	case 403, 451, 429:
-		// Only a filter's own block page proves the path is refused. An
-		// application-level 403 (bot detection, a private API) means the
-		// request reached the site, which is what this check is about.
-		return r.BlockPage == ""
-	}
-	return true
+	return r.Handshake
 }
 
 func nameMismatch(err error) bool {

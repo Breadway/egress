@@ -61,6 +61,9 @@ type Controller struct {
 	// shareReports controls outbound learning only. The feed is still read, so
 	// a device that stops sharing keeps receiving the circle's blocks.
 	shareReports atomic.Bool
+	// generation changes with the network, so a probe that finishes after the
+	// switch does not write the old network's verdict into the new profile.
+	generation atomic.Uint64
 }
 
 func NewController(network, iface string, routes *RouteManager, logger *log.Logger) *Controller {
@@ -169,6 +172,7 @@ func (c *Controller) SetNetwork(network, iface string) {
 	c.load(network)
 	c.probing = map[string]bool{}
 	c.blockedIPs = map[string][]string{}
+	c.generation.Add(1)
 	reporter := c.reporter
 	c.mu.Unlock()
 	reporter.SetNetwork(network)
@@ -435,6 +439,7 @@ func (c *Controller) Observe(domain string) {
 
 func (c *Controller) probe(domain string) {
 	c.sem <- struct{}{}
+	gen := c.generation.Load()
 	opts := ProbeOptions{
 		Interface: c.iface,
 		Timeout:   ProbeTimeout,
@@ -448,6 +453,14 @@ func (c *Controller) probe(domain string) {
 	}
 	res := ProbeConfirmed(context.Background(), domain, opts)
 	<-c.sem
+	if c.generation.Load() != gen {
+		// The network changed while the probe ran. Its answer belongs to the
+		// old profile, so drop it instead of writing it into the new one.
+		c.mu.Lock()
+		delete(c.probing, domain)
+		c.mu.Unlock()
+		return
+	}
 
 	now := time.Now()
 	c.mu.Lock()
@@ -583,9 +596,41 @@ func (c *Controller) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-clean.C:
-			c.routes.Cleanup(time.Now())
+			now := time.Now()
+			c.routes.Cleanup(now)
+			c.ReconcileRoutes(now)
 		case <-sweep.C:
 			c.Sweep()
+		}
+	}
+}
+
+// ReconcileRoutes drops host routes whose verdict has expired or changed. An
+// address stays while any other blocked domain still owns it, so removing one
+// domain's verdict never breaks another's route.
+func (c *Controller) ReconcileRoutes(now time.Time) {
+	if c.routes == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.profile == nil {
+		c.mu.Unlock()
+		return
+	}
+	owners := map[string]int{}
+	for domain, ips := range c.blockedIPs {
+		if c.profile.State(domain, now) != StateBlocked {
+			delete(c.blockedIPs, domain)
+			continue
+		}
+		for _, ip := range ips {
+			owners[ip]++
+		}
+	}
+	c.mu.Unlock()
+	for _, ip := range c.routes.Prefixes() {
+		if owners[ip] == 0 {
+			c.routes.Remove([]string{ip})
 		}
 	}
 }
@@ -728,7 +773,11 @@ func (c *Controller) resolveConflicts(domains []feedDomain) {
 		go func(domain string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
+			gen := c.generation.Load()
 			res := ProbeConfirmed(ctx, domain, ProbeOptions{Interface: c.iface, Timeout: ProbeTimeout})
+			if c.generation.Load() != gen {
+				return
+			}
 			answer := ""
 			switch {
 			case res.State == StateBlocked:
@@ -763,7 +812,11 @@ func (c *Controller) refreshSites(due []feedDomain) {
 		go func(domain string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
+			gen := c.generation.Load()
 			res := ProbeConfirmed(ctx, domain, ProbeOptions{Interface: c.iface, Timeout: ProbeTimeout})
+			if c.generation.Load() != gen {
+				return
+			}
 			state := ""
 			switch {
 			case res.State == StateBlocked:

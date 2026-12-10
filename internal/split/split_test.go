@@ -603,6 +603,52 @@ func TestLoadProfileMigratesFeedBlocksToHints(t *testing.T) {
 	}
 }
 
+// An expired verdict loses its route, but a shared address stays while another
+// blocked domain still owns it.
+func TestReconcileRoutesKeepsSharedAndDropsExpired(t *testing.T) {
+	now := time.Now()
+	p := NewProfile("net")
+	p.AddBlocked("a.example", EvidenceInterceptPage, now)
+	p.AddBlocked("b.example", EvidenceInterceptPage, now)
+	p.AddBlocked("c.example", EvidenceInterceptPage, now)
+	p.Entries["d.example"] = DomainEntry{State: StateBlocked, Expires: now.Add(-time.Hour)}
+
+	rm := NewRouteManager("wg0", log.New(io.Discard, "", 0))
+	var deleted []string
+	rm.run = func(args ...string) error {
+		if len(args) >= 2 && args[0] == "del" {
+			deleted = append(deleted, args[1])
+		}
+		return nil
+	}
+	for _, ip := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"} {
+		rm.routes[ip] = now.Add(time.Hour)
+		rm.order = append(rm.order, ip)
+	}
+	c := &Controller{
+		profile: p,
+		path:    filepath.Join(t.TempDir(), "p.json"),
+		routes:  rm,
+		log:     log.New(io.Discard, "", 0),
+		blockedIPs: map[string][]string{
+			"a.example": {"10.0.0.1"},
+			"b.example": {"10.0.0.1"},
+			"c.example": {"10.0.0.2"},
+			"d.example": {"10.0.0.3"},
+		},
+	}
+	c.ReconcileRoutes(now)
+	if len(deleted) != 1 || deleted[0] != "10.0.0.3" {
+		t.Fatalf("deleted = %v, want only the expired owner's address", deleted)
+	}
+	if _, ok := c.blockedIPs["d.example"]; ok {
+		t.Fatal("expired domain kept its tracked addresses")
+	}
+	if _, ok := c.blockedIPs["a.example"]; !ok {
+		t.Fatal("shared address lost its owner")
+	}
+}
+
 func TestDeviceIDAtStable(t *testing.T) {
 	dir := t.TempDir()
 	first := deviceIDAt(dir)
