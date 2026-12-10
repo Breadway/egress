@@ -64,7 +64,19 @@ type Controller struct {
 	// generation changes with the network, so a probe that finishes after the
 	// switch does not write the old network's verdict into the new profile.
 	generation atomic.Uint64
+	// gateway is the network's own resolver, compared with the egress answer
+	// so a DNS sinkhole can be named as evidence.
+	gateway string
+	// retries counts user-driven retries, the denominator for the
+	// false-positive rate.
+	retries atomic.Int64
 }
+
+// SetGateway records the network's resolver for the sinkhole comparison.
+func (c *Controller) SetGateway(gateway string) { c.gateway = gateway }
+
+// Retries is the number of user retries since this process started.
+func (c *Controller) Retries() int64 { return c.retries.Load() }
 
 func NewController(network, iface string, routes *RouteManager, logger *log.Logger) *Controller {
 	c := &Controller{
@@ -426,6 +438,7 @@ func (c *Controller) Retry(domain string) bool {
 	if !known {
 		return false
 	}
+	c.retries.Add(1)
 	c.startProbe(domain, 0)
 	return true
 }
@@ -460,6 +473,12 @@ func (c *Controller) probe(domain string) {
 		delete(c.probing, domain)
 		c.mu.Unlock()
 		return
+	}
+	if res.State == StateBlocked {
+		if reason := c.sinkholeHint(context.Background(), domain, parseProbeIPs(res.IPs)); reason != "" {
+			res.Evidence = EvidenceDNSSinkhole
+			log.Printf("split: %s looks DNS-sinkholed: %s", domain, reason)
+		}
 	}
 
 	now := time.Now()
@@ -506,7 +525,7 @@ func (c *Controller) probe(domain string) {
 // something acting on the path.
 func strongBlockEvidence(e Evidence) bool {
 	switch e {
-	case EvidenceIPRejected, EvidenceCertSubstitution, EvidenceFeed:
+	case EvidenceIPRejected, EvidenceCertSubstitution, EvidenceFeed, EvidenceDNSSinkhole:
 		return true
 	}
 	return strings.HasPrefix(string(e), string(EvidenceInterceptPage))
@@ -633,6 +652,68 @@ func (c *Controller) ReconcileRoutes(now time.Time) {
 			c.routes.Remove([]string{ip})
 		}
 	}
+}
+
+// sinkholeHint compares the network's own resolver with the address the
+// authenticated resolver returned. Only a private or loopback answer is named:
+// a CDN or split-horizon difference is normal.
+func (c *Controller) sinkholeHint(ctx context.Context, domain string, trusted []net.IP) string {
+	if c.gateway == "" || len(trusted) == 0 {
+		return ""
+	}
+	gatewayIPs, err := lookupAt(ctx, c.gateway, domain)
+	if err != nil || len(gatewayIPs) == 0 {
+		return ""
+	}
+	if !suspiciousDNSAnswer(gatewayIPs) {
+		return ""
+	}
+	return "gateway " + c.gateway + " answered " + joinIPs(gatewayIPs) + " while egress answered " + joinIPs(trusted)
+}
+
+// lookupAt asks one specific resolver, so a comparison records which server
+// answered instead of trusting whichever one the system happens to use.
+func lookupAt(ctx context.Context, server, domain string) ([]net.IP, error) {
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "udp", net.JoinHostPort(server, "53"))
+		},
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	addrs, err := resolver.LookupIPAddr(lookupCtx, domain)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if a.IP.To4() != nil {
+			out = append(out, a.IP)
+		}
+	}
+	return out, nil
+}
+
+// suspiciousDNSAnswer names the answers that can only be a sinkhole: a private,
+// loopback, link-local or unspecified address for a public name. A merely
+// different public address is not enough, because CDNs and split-horizon
+// resolvers differ legitimately.
+func suspiciousDNSAnswer(ips []net.IP) bool {
+	for _, ip := range ips {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
+			return true
+		}
+	}
+	return false
+}
+
+func joinIPs(ips []net.IP) string {
+	parts := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		parts = append(parts, ip.String())
+	}
+	return strings.Join(parts, ",")
 }
 
 func (c *Controller) trackIPsLocked(domain string, ips []net.IP) {

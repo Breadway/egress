@@ -649,6 +649,28 @@ func TestReconcileRoutesKeepsSharedAndDropsExpired(t *testing.T) {
 	}
 }
 
+// Only an answer that cannot be legitimate counts as a sinkhole. A CDN or a
+// split-horizon resolver returning another public address does not.
+func TestSuspiciousDNSAnswer(t *testing.T) {
+	cases := []struct {
+		name string
+		ips  []net.IP
+		want bool
+	}{
+		{"private", []net.IP{net.ParseIP("10.0.0.1")}, true},
+		{"loopback", []net.IP{net.ParseIP("127.0.0.1")}, true},
+		{"link local", []net.IP{net.ParseIP("169.254.1.1")}, true},
+		{"public cdn", []net.IP{net.ParseIP("104.21.2.117")}, false},
+		{"several public", []net.IP{net.ParseIP("104.21.2.117"), net.ParseIP("172.67.129.35")}, false},
+		{"empty", nil, false},
+	}
+	for _, tc := range cases {
+		if got := suspiciousDNSAnswer(tc.ips); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestDeviceIDAtStable(t *testing.T) {
 	dir := t.TempDir()
 	first := deviceIDAt(dir)

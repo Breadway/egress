@@ -677,7 +677,11 @@ const (
 	// returned the filter's own block page. TLS interception with a trusted CA
 	// makes that indistinguishable from the real site by status code alone.
 	EvidenceInterceptPage Evidence = "intercept-page"
-	EvidenceSeed          Evidence = "seed"
+	// EvidenceDNSSinkhole is a blocked probe where the network's own resolver
+	// answered a private or loopback address for the name, which the egress
+	// resolver did not.
+	EvidenceDNSSinkhole Evidence = "dns-sinkhole"
+	EvidenceSeed        Evidence = "seed"
 )
 
 const (

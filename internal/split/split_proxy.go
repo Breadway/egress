@@ -499,6 +499,9 @@ type Proxy struct {
 	// warnedNoCreds keeps a credential-less install from logging the same
 	// skipped relay on every connection.
 	warnedNoCreds bool
+	// demoted counts blocks a working direct path overturned, the numerator
+	// of the false-positive rate.
+	demoted atomic.Int64
 	// routed remembers hosts whose routes were already requested, so a request
 	// to a persisted blocked host still gets its route without a lookup per
 	// connection.
@@ -637,14 +640,25 @@ func (p *Proxy) noteRelayFallback(host string) {
 	host = core.NormalizeDomain(host)
 	now := time.Now()
 	p.mu.Lock()
+	changed := false
 	if _, ok := p.profile.Entries[host]; ok {
 		p.profile.AddAllowed(host, EvidenceFeed, now)
 		if err := p.profile.Save(p.path); err != nil {
 			p.log.Printf("proxy: save profile: %v", err)
 		}
+		changed = true
 	}
 	p.mu.Unlock()
+	if changed {
+		// A block the direct path disproves is a false positive. Count it so
+		// the rate is measurable instead of anecdotal.
+		n := p.demoted.Add(1)
+		p.log.Printf("proxy: direct path worked for %s; demoted the block (%d total)", host, n)
+	}
 }
+
+// Demoted counts blocks a working direct path overturned.
+func (p *Proxy) Demoted() int64 { return p.demoted.Load() }
 
 // Network is the local profile key, for display.
 func (p *Proxy) Network() string { return p.network }

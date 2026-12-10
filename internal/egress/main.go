@@ -798,6 +798,7 @@ func cmdSupervise(args []string) error {
 			routes.OnChange(direct.SetPrefixes)
 		}
 		splitter = split.NewController(network, iface, routes, appLogger())
+		splitter.SetGateway(gateway)
 		splitter.SetNetworkAliases(ident.Aliases)
 		if direct != nil {
 			splitter.SetExitsHandler(direct.SetExits)
