@@ -210,7 +210,7 @@ func (p *Proxy) forwardMITM(client *tls.Conn, req *http.Request, host, target st
 		if sig != "" {
 			p.markBlocked(host, string(EvidenceInterceptPage)+":"+sig)
 			resp.Body.Close()
-			if replayable {
+			if replayable && retrySafe(req, body) {
 				if retry, rerr := p.retryMITM(ctx, req, host, target, body); rerr == nil {
 					defer retry.Body.Close()
 					if err := retry.Write(client); err != nil {
@@ -221,7 +221,7 @@ func (p *Proxy) forwardMITM(client *tls.Conn, req *http.Request, host, target st
 					p.log.Printf("proxy: intercept retry for %s failed: %v", host, rerr)
 				}
 			} else {
-				p.log.Printf("proxy: %s was blocked but its request body is too large to retry", host)
+				p.log.Printf("proxy: %s was blocked but the request is not safe to retry", host)
 			}
 			// The retry failed or was not possible. Send what we have so the
 			// request completes rather than hanging the browser.
@@ -243,6 +243,20 @@ func (p *Proxy) forwardMITM(client *tls.Conn, req *http.Request, host, target st
 
 func keepAlive(req *http.Request, resp *http.Response) bool {
 	return !req.Close && !resp.Close
+}
+
+// retrySafe reports whether repeating the request cannot repeat a side
+// effect. A request with no body is safe; GET, HEAD and OPTIONS are safe even
+// with one. A POST with a body is not.
+func retrySafe(req *http.Request, body []byte) bool {
+	if len(body) == 0 {
+		return true
+	}
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	return false
 }
 
 // retryMITM repeats the request through the blocked-destination path after a

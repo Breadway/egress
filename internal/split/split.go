@@ -729,9 +729,17 @@ func (c *Controller) resolveConflicts(domains []feedDomain) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			res := ProbeConfirmed(ctx, domain, ProbeOptions{Interface: c.iface, Timeout: ProbeTimeout})
-			answer := "allowed"
-			if res.State == StateBlocked {
+			answer := ""
+			switch {
+			case res.State == StateBlocked:
 				answer = "blocked"
+			case res.State == StateAllowed && !res.Transient && !res.Weak:
+				answer = "allowed"
+			}
+			if answer == "" {
+				// Inconclusive: leave the domain contested rather than
+				// publishing an answer the probe did not prove.
+				return
 			}
 			evidence := string(res.Evidence)
 			if evidence == "" {
@@ -756,9 +764,16 @@ func (c *Controller) refreshSites(due []feedDomain) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			res := ProbeConfirmed(ctx, domain, ProbeOptions{Interface: c.iface, Timeout: ProbeTimeout})
-			state := "allowed"
-			if res.State == StateBlocked {
+			state := ""
+			switch {
+			case res.State == StateBlocked:
 				state = "blocked"
+			case res.State == StateAllowed && !res.Transient && !res.Weak:
+				state = "allowed"
+			}
+			if state == "" {
+				// An inconclusive refresh proves nothing; keep the entry.
+				return
 			}
 			evidence := string(res.Evidence)
 			if evidence == "" {
@@ -767,8 +782,8 @@ func (c *Controller) refreshSites(due []feedDomain) {
 			if c.shareReports.Load() {
 				c.reporter.ReportObservation(ctx, domain, state, evidence, false)
 			}
-			// A refresh that comes back allowed is real evidence: record it
-			// locally so this device stops routing the domain.
+			// A definitive refresh is real evidence: record it locally so this
+			// device stops routing an allowed domain, or blocks a refused one.
 			now := time.Now()
 			c.mu.Lock()
 			if recordProbeOutcome(c.profile, domain, res, now) {

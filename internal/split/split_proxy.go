@@ -422,8 +422,23 @@ func classifyTLSError(err error) (DomainState, Evidence) {
 	if err == nil {
 		return StateUnknown, EvidenceNone
 	}
-	if isCertError(err) {
+	// A certificate for a different name is interception. An expired
+	// certificate, a bad clock or an untrusted CA is not proof of a filter:
+	// captive portals and misconfigured sites look the same. Those stay hints.
+	var hostname x509.HostnameError
+	if errors.As(err, &hostname) {
 		return StateBlocked, EvidenceCertSubstitution
+	}
+	var invalid x509.CertificateInvalidError
+	if errors.As(err, &invalid) {
+		if invalid.Reason == x509.Expired {
+			return StateUnknown, EvidenceTLSStall
+		}
+		return StateBlocked, EvidenceCertSubstitution
+	}
+	var unknown x509.UnknownAuthorityError
+	if errors.As(err, &unknown) {
+		return StateUnknown, EvidenceTLSStall
 	}
 	if isTimeout(err) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return StateBlocked, EvidenceTLSStall
@@ -743,7 +758,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	// A host that is already known-blocked goes straight to the exit. An
 	// allowed or unknown host is intercepted so a path or category block on
 	// the actual URL can be seen.
-	if port == "443" && mode != StateBlocked && p.interceptorFor() != nil {
+	if port == "443" && mode != StateBlocked && p.interceptorFor() != nil && !p.overrides.Allowed(host) {
 		p.serveMITM(w, r, host, r.Host)
 		return
 	}
