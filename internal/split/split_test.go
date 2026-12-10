@@ -289,7 +289,7 @@ func TestHeadFetch(t *testing.T) {
 		_, _ = server.Read(buf)
 		_, _ = server.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 5\r\n\r\nnope!"))
 	}()
-	status, body, err := headFetch(client, "example.com", "test", time.Second)
+	status, body, location, err := headFetch(client, "example.com", "test", time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,6 +298,41 @@ func TestHeadFetch(t *testing.T) {
 	}
 	if body != "nope!" {
 		t.Errorf("body %q, want the bytes after the headers", body)
+	}
+	if location != "" {
+		t.Errorf("location %q, want empty", location)
+	}
+}
+
+// A filter can answer with a redirect whose Location is the only place the
+// appliance names itself, and a 200 block page can put its title past the old
+// 8 KB read limit.
+func TestHeadFetchKeepsRedirectLocationAndDeepBody(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	page := "<html><head><title>Web Filter Violation</title></head><body>" +
+		strings.Repeat(" ", 10000) + "<h1>FortiGuard</h1></body></html>"
+	go func() {
+		defer server.Close()
+		buf := make([]byte, 512)
+		_, _ = server.Read(buf)
+		_, _ = server.Write([]byte("HTTP/1.1 302 Found\r\nLocation: https://blocked.fortinet.com/blocked\r\n\r\n" + page))
+	}()
+	status, body, location, err := headFetch(client, "example.com", "test", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != 302 {
+		t.Errorf("status %d, want 302", status)
+	}
+	if location != "https://blocked.fortinet.com/blocked" {
+		t.Errorf("location %q", location)
+	}
+	if len(body) < 10000 || !strings.Contains(body, "Web Filter Violation") {
+		t.Errorf("body was not read past the old 8 KB limit: %d bytes", len(body))
+	}
+	if got := blockPageSignature(status, htmlTitle(body), body, location); got != "fortigate" {
+		t.Errorf("signature %q, want fortigate", got)
 	}
 }
 
@@ -1044,24 +1079,30 @@ const fortigateBlockPage = `<html><head><title>Web Filter Violation</title></hea
 
 func TestBlockPageSignature(t *testing.T) {
 	cases := []struct {
-		name   string
-		status int
-		title  string
-		body   string
-		want   string
+		name     string
+		status   int
+		title    string
+		body     string
+		location string
+		want     string
 	}{
-		{"real fortigate page", 403, "Web Filter Violation", fortigateBlockPage, "fortigate"},
-		{"title alone", 200, "Web Filter Violation", "<html></html>", "fortigate"},
-		{"vendor url alone", 200, "", `<a href="https://globalurl.fortinet.net/rate/submit.php?id=1">x</a>`, "fortigate"},
-		{"refusal with vendor name", 403, "", "<p>Fortinet Unified Threat Management</p>", "fortigate"},
+		{name: "real fortigate page", status: 403, title: "Web Filter Violation", body: fortigateBlockPage, want: "fortigate"},
+		{name: "title alone", status: 200, title: "Web Filter Violation", body: "<html></html>", want: "fortigate"},
+		{name: "vendor url alone", status: 200, body: `<a href="https://globalurl.fortinet.net/rate/submit.php?id=1">x</a>`, want: "fortigate"},
+		{name: "refusal with vendor name", status: 403, body: "<p>Fortinet Unified Threat Management</p>", want: "fortigate"},
+		{name: "fortigate redirect location", status: 302, location: "https://blocked.fortinet.com/blocked", want: "fortigate"},
+		{name: "ordinary redirect", status: 302, location: "https://www.example.com/", want: ""},
+		// A vendor's own site is not its block page.
+		{name: "fortinet site redirect", status: 302, location: "https://www.fortinet.com/", want: ""},
+		{name: "deep 200 block page", status: 200, title: "Web Filter Violation", body: strings.Repeat(" ", 10000) + fortigateBlockPage, want: "fortigate"},
 		// A security site discussing the appliance is not a block page.
-		{"article about fortinet", 200, "Why FortiGuard blocks sites", "<p>Fortinet and FortiGuard explained.</p>", ""},
-		{"ordinary site", 200, "Poki - Free Online Games", "<p>Play free games.</p>", ""},
-		{"ordinary 403", 403, "Access denied", "<p>Cloudflare Ray ID: abc</p>", ""},
-		{"empty", 0, "", "", ""},
+		{name: "article about fortinet", status: 200, title: "Why FortiGuard blocks sites", body: "<p>Fortinet and FortiGuard explained.</p>", want: ""},
+		{name: "ordinary site", status: 200, title: "Poki - Free Online Games", body: "<p>Play free games.</p>", want: ""},
+		{name: "ordinary 403", status: 403, title: "Access denied", body: "<p>Cloudflare Ray ID: abc</p>", want: ""},
+		{name: "empty", status: 0, want: ""},
 	}
 	for _, c := range cases {
-		if got := blockPageSignature(c.status, c.title, c.body); got != c.want {
+		if got := blockPageSignature(c.status, c.title, c.body, c.location); got != c.want {
 			t.Errorf("%s: signature = %q, want %q", c.name, got, c.want)
 		}
 	}
@@ -1178,5 +1219,109 @@ func TestForcedAllowOverrideDoesNotRoute(t *testing.T) {
 	c.HandleAnswer("example.com", []net.IP{net.IPv4(93, 184, 216, 34)}, 2*time.Minute)
 	if rm.Count() != 0 {
 		t.Fatalf("forced allow still routed: %v", calls)
+	}
+}
+
+// The hub relay key must survive a control-plane outage, so it is cached to
+// disk when the feed provides it.
+func TestHubRelayKeyCached(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub-relay-key")
+	old := hubRelayKeyPath
+	hubRelayKeyPath = func() string { return path }
+	defer func() { hubRelayKeyPath = old }()
+
+	c := &Controller{}
+	c.SetHubRelayKey("hub-key-value")
+	if got := c.HubRelayKey(); got != "hub-key-value" {
+		t.Fatalf("HubRelayKey = %q", got)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(data)) != "hub-key-value" {
+		t.Fatalf("cached key = %q", data)
+	}
+	// An empty key never erases the cache.
+	c.SetHubRelayKey("")
+	if got := c.HubRelayKey(); got != "hub-key-value" {
+		t.Fatalf("HubRelayKey after empty = %q", got)
+	}
+}
+
+func TestPrefixExitsUsesServedAndAssignments(t *testing.T) {
+	c := &Controller{
+		blockedIPs: map[string][]string{
+			// Anycast address that is not in Charon's assigned /24.
+			"i.imgur.com":   {"199.232.196.193"},
+			"other.example": {"198.51.100.7"},
+		},
+	}
+	c.SetServed(map[string]string{"i.imgur.com": "hestia"})
+	c.SetAssignments(map[string]string{
+		"146.75.92.0/24":   "hestia",
+		"203.0.113.128/25": "hestia",
+	})
+	got := c.PrefixExits([]string{
+		"199.232.196.193", "146.75.92.9", "203.0.113.200", "203.0.113.10", "198.51.100.7",
+	})
+	if len(got["hestia"]) != 3 ||
+		!containsString(got["hestia"], "199.232.196.193") ||
+		!containsString(got["hestia"], "146.75.92.9") ||
+		!containsString(got["hestia"], "203.0.113.200") {
+		t.Fatalf("hestia = %v, want the served domain and assigned prefixes", got["hestia"])
+	}
+	cloud := got[""]
+	if len(cloud) != 2 ||
+		!containsString(cloud, "203.0.113.10") ||
+		!containsString(cloud, "198.51.100.7") {
+		t.Fatalf("cloud = %v, want the unassigned prefixes", cloud)
+	}
+}
+
+func containsString(list []string, want string) bool {
+	for _, item := range list {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
+// The control plane's answer is cached in the profile, so an outage keeps the
+// last routing instead of losing it.
+func TestControlStateCachedInProfile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile.json")
+	c := &Controller{profile: NewProfile("n"), path: path}
+	c.SetAssignments(map[string]string{"146.75.92.0/24": "hestia"})
+	c.SetServed(map[string]string{"i.imgur.com": "hestia"})
+
+	p, err := LoadProfile(path, "n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Assignments["146.75.92.0/24"] != "hestia" || p.Served["i.imgur.com"] != "hestia" {
+		t.Fatalf("cached state = %v %v", p.Assignments, p.Served)
+	}
+}
+
+// Without a relay credential the SOCKS fallback must be skipped, not attempted
+// and logged as a failure on every connection.
+func TestTryExitSkipsRelayWithoutCredentials(t *testing.T) {
+	p := NewProxy("n", t.TempDir(), "127.0.0.1:0", "127.0.0.1:1080", "", "", log.New(io.Discard, "", 0))
+	dialed := 0
+	p.socksDial = func(context.Context, string, string, string, string) (net.Conn, error) {
+		dialed++
+		return nil, errors.New("must not be called")
+	}
+	p.dial = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("direct down")
+	}
+	p.tunnelUp = func() bool { return false }
+	if conn := p.tryExit(context.Background(), "example.com:443"); conn != nil {
+		t.Fatal("no exit should be available")
+	}
+	if dialed != 0 {
+		t.Fatalf("socksDial called %d times without credentials", dialed)
 	}
 }

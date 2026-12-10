@@ -299,16 +299,17 @@ func TestMergeAddresses(t *testing.T) {
 	cases := []struct {
 		name string
 		in   []string
-		seed string
+		seed []string
 		want []string
 	}{
-		{"seed only", nil, "152.69.174.7", []string{"152.69.174.7"}},
-		{"seed already there", []string{"152.69.174.7"}, "152.69.174.7", []string{"152.69.174.7"}},
-		{"seed appended", []string{"203.0.113.9"}, "152.69.174.7", []string{"203.0.113.9", "152.69.174.7"}},
-		{"dedupe", []string{"203.0.113.9", "203.0.113.9"}, "152.69.174.7", []string{"203.0.113.9", "152.69.174.7"}},
+		{"seed only", nil, []string{"152.69.174.7"}, []string{"152.69.174.7"}},
+		{"seed already there", []string{"152.69.174.7"}, []string{"152.69.174.7"}, []string{"152.69.174.7"}},
+		{"seed first", []string{"203.0.113.9"}, []string{"152.69.174.7"}, []string{"152.69.174.7", "203.0.113.9"}},
+		{"dedupe", []string{"203.0.113.9", "203.0.113.9"}, []string{"152.69.174.7"}, []string{"152.69.174.7", "203.0.113.9"}},
+		{"several seeds keep their order", []string{"203.0.113.9", "198.51.100.7"}, []string{"140.238.198.192", "152.69.174.7"}, []string{"140.238.198.192", "152.69.174.7", "203.0.113.9", "198.51.100.7"}},
 	}
 	for _, tc := range cases {
-		got := mergeAddresses(tc.in, tc.seed)
+		got := mergeAddresses(tc.in, tc.seed...)
 		if len(got) != len(tc.want) {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 			continue
