@@ -16,6 +16,35 @@ func rawNetwork(gateway, mac string) Raw {
 	}
 }
 
+// The id is a hash of every signal, so the friendly label is only knowable
+// while the network is active. It must be recorded then, kept when the SSID
+// cannot be read later, and looked up by id or alias.
+func TestStoreRecordsLocalLabel(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.Resolve(rawNetwork("10.179.160.1", "a2:05:d6:dc:bf:cb"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Name(first.ID); got != "NCC" {
+		t.Fatalf("label = %q, want the SSID", got)
+	}
+	// A later sighting without an SSID must not erase the label.
+	blind := rawNetwork("10.179.160.1", "a2:05:d6:dc:bf:cb")
+	blind.SSID = ""
+	if _, err := store.Resolve(blind, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Name(first.ID); got != "NCC" {
+		t.Fatalf("label after a blind sighting = %q", got)
+	}
+	if got := store.Name("0123456789abcdef0123456789abcdef"); got != "" {
+		t.Fatalf("unknown id label = %q, want empty", got)
+	}
+}
+
 func TestCanonicalIDSurvivesGatewayChange(t *testing.T) {
 	a := Build(rawNetwork("10.179.160.1", "a2:05:d6:dc:bf:cb"))
 	b := Build(rawNetwork("10.179.160.40", "a2:05:d6:dc:bf:cb"))

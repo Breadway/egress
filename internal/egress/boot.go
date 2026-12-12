@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strings"
 
+	"egress/internal/netid"
 	"egress/internal/split"
 )
 
@@ -63,7 +66,7 @@ func cmdBoot(args []string) error {
 // cmdNetworks manages the SSID allowlist used by the per-user proxy.
 func cmdNetworks(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: egress networks list|add <ssid>|remove <ssid>|clear")
+		return errors.New("usage: egress networks list|profiles|add <ssid>|remove <ssid>|clear")
 	}
 	dir := split.ProfileDir()
 	if runtime.GOOS != "windows" {
@@ -128,6 +131,50 @@ func cmdNetworks(args []string) error {
 		}
 		fmt.Println("any network")
 		return nil
+	case "profiles":
+		return listNetworkProfiles(dir)
 	}
 	return fmt.Errorf("unknown networks action %q", args[0])
+}
+
+// listNetworkProfiles shows every split profile on this device with the label
+// recorded the last time the network was active. The network id is a hash of
+// every signal, so the stored label is the only human-readable name; nothing
+// can be recovered from the id itself.
+func listNetworkProfiles(dir string) error {
+	store, err := netid.Open(dir)
+	if err != nil {
+		return err
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "split-*.json"))
+	if err != nil {
+		return err
+	}
+	sort.Strings(files)
+	shown := 0
+	for _, path := range files {
+		base := strings.TrimSuffix(filepath.Base(path), ".json")
+		id := strings.TrimPrefix(base, "split-")
+		if id == base || strings.Contains(base, ".bak-") {
+			continue
+		}
+		label := store.Name(id)
+		if label == "" {
+			label = "(unnamed: not seen on this device)"
+		}
+		updated := ""
+		if info, serr := os.Stat(path); serr == nil {
+			updated = info.ModTime().Format("2006-01-02 15:04")
+		}
+		entries := 0
+		if p, perr := split.LoadProfile(path, id); perr == nil {
+			entries = len(p.Entries)
+		}
+		fmt.Printf("%-34s %-32s %4d entries  %s\n", id, label, entries, updated)
+		shown++
+	}
+	if shown == 0 {
+		fmt.Println("no network profiles yet")
+	}
+	return nil
 }

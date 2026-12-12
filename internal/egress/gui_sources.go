@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"egress/internal/guiapi"
+	"egress/internal/netid"
 	"egress/internal/split"
 	"egress/internal/supervisor"
 )
@@ -135,6 +136,9 @@ func newGUISources(
 			network, domains := splitter.StatusSnapshot()
 			if network != "" {
 				st.Network = network
+				if store, err := netid.Open(split.ProfileDir()); err == nil {
+					st.NetworkName = store.Name(network)
+				}
 			}
 			st.UnblockedToday = len(domains)
 		}
