@@ -137,6 +137,22 @@ func cmdNetworks(args []string) error {
 	return fmt.Errorf("unknown networks action %q", args[0])
 }
 
+// labelForProfile matches a profile file to its store record. The filename is
+// the sanitized id (a legacy key stores "unknown|1.2.3.4" as
+// "unknown_1.2.3.4"), so each record id and alias is mapped through the same
+// ProfilePathIn before comparing.
+func labelForProfile(store *netid.Store, dir, path string) string {
+	for _, rec := range store.Records() {
+		keys := append([]string{rec.ID}, rec.Aliases...)
+		for _, key := range keys {
+			if split.ProfilePathIn(dir, key) == path {
+				return rec.Name
+			}
+		}
+	}
+	return ""
+}
+
 // listNetworkProfiles shows every split profile on this device with the label
 // recorded the last time the network was active. The network id is a hash of
 // every signal, so the stored label is the only human-readable name; nothing
@@ -158,7 +174,7 @@ func listNetworkProfiles(dir string) error {
 		if id == base || strings.Contains(base, ".bak-") {
 			continue
 		}
-		label := store.Name(id)
+		label := labelForProfile(store, dir, path)
 		if label == "" {
 			label = "(unnamed: not seen on this device)"
 		}
