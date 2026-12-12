@@ -36,19 +36,22 @@ const (
 
 // Status is the Home screen's whole model.
 type Status struct {
-	Version        string       `json:"version"`
-	Online         bool         `json:"online"`
-	Connected      bool         `json:"connected"`
-	ConnectedSince time.Time    `json:"connected_since"`
-	Mode           Mode         `json:"mode"`
-	Path           string       `json:"path"`
-	Exit           string       `json:"exit"`
-	SpeedMbps      float64      `json:"speed_mbps"`
-	DataGB         float64      `json:"data_gb"`
-	UnblockedToday int          `json:"unblocked_today"`
-	CircleOnline   int          `json:"circle_online"`
-	Network        string       `json:"network"`
-	Exits          []ExitOption `json:"exits,omitempty"`
+	Version        string    `json:"version"`
+	Online         bool      `json:"online"`
+	Connected      bool      `json:"connected"`
+	ConnectedSince time.Time `json:"connected_since"`
+	Mode           Mode      `json:"mode"`
+	Path           string    `json:"path"`
+	Exit           string    `json:"exit"`
+	SpeedMbps      float64   `json:"speed_mbps"`
+	DataGB         float64   `json:"data_gb"`
+	UnblockedToday int       `json:"unblocked_today"`
+	CircleOnline   int       `json:"circle_online"`
+	Network        string    `json:"network"`
+	// NetworkName is the local label recorded when this network was last seen.
+	// It is empty until the device has connected to it.
+	NetworkName string       `json:"network_name,omitempty"`
+	Exits       []ExitOption `json:"exits,omitempty"`
 }
 
 // ExitOption is one registered exit the user can choose. The id stays local;

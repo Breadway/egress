@@ -83,6 +83,26 @@ func (s *Store) Records() []Record {
 	return out
 }
 
+// Name returns the local friendly label for a network id or one of its
+// aliases, or "" when this device has never seen that network. The label is
+// recorded when the network is active, because the id is a hash of every
+// signal and nothing can be recovered from it later.
+func (s *Store) Name(id string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, rec := range s.data.Networks {
+		if rec.ID == id {
+			return rec.Name
+		}
+		for _, alias := range rec.Aliases {
+			if alias == id {
+				return rec.Name
+			}
+		}
+	}
+	return ""
+}
+
 func (s *Store) byIDLocked(id string) (int, bool) {
 	for i := range s.data.Networks {
 		if s.data.Networks[i].ID == id {
@@ -170,7 +190,7 @@ func (s *Store) Resolve(raw Raw, aliases []string, verify VerifyFunc) (Record, e
 	for i := range s.data.Networks {
 		rec := &s.data.Networks[i]
 		if rec.Fingerprint != "" && rec.Fingerprint == fingerprint && DefaultVerify(*rec, raw, sig) {
-			s.updateLocked(rec, sig, "", aliases, now, 1.0)
+			s.updateLocked(rec, sig, "", aliases, now, 1.0, networkName(raw))
 			return *rec, s.saveLocked()
 		}
 	}
@@ -181,7 +201,7 @@ func (s *Store) Resolve(raw Raw, aliases []string, verify VerifyFunc) (Record, e
 		if i, ok := s.byIDLocked(id); ok {
 			rec := &s.data.Networks[i]
 			if DefaultVerify(*rec, raw, sig) {
-				s.updateLocked(rec, sig, id, aliases, now, 1.0)
+				s.updateLocked(rec, sig, id, aliases, now, 1.0, networkName(raw))
 				return *rec, s.saveLocked()
 			}
 		}
@@ -190,7 +210,7 @@ func (s *Store) Resolve(raw Raw, aliases []string, verify VerifyFunc) (Record, e
 		if i, ok := s.byIDLocked(alias); ok {
 			rec := &s.data.Networks[i]
 			if aliasVerify(*rec, sig) {
-				s.updateLocked(rec, sig, "", aliases, now, 0.8)
+				s.updateLocked(rec, sig, "", aliases, now, 0.8, networkName(raw))
 				return *rec, s.saveLocked()
 			}
 		}
@@ -227,7 +247,7 @@ func (s *Store) Resolve(raw Raw, aliases []string, verify VerifyFunc) (Record, e
 		if !verify(*c.rec, raw, sig) {
 			continue
 		}
-		s.updateLocked(c.rec, sig, sig.CanonicalID(), aliases, now, 0.7)
+		s.updateLocked(c.rec, sig, sig.CanonicalID(), aliases, now, 0.7, networkName(raw))
 		return *c.rec, s.saveLocked()
 	}
 
@@ -252,7 +272,7 @@ func (s *Store) Resolve(raw Raw, aliases []string, verify VerifyFunc) (Record, e
 	return rec, nil
 }
 
-func (s *Store) updateLocked(rec *Record, sig Signals, canonical string, aliases []string, now time.Time, confidence float64) {
+func (s *Store) updateLocked(rec *Record, sig Signals, canonical string, aliases []string, now time.Time, confidence float64, label string) {
 	// Merge rather than replace. One failed ARP or DHCP read must not erase a
 	// strong anchor that still separates this network from another site.
 	if rec.Signals == nil {
@@ -272,6 +292,13 @@ func (s *Store) updateLocked(rec *Record, sig Signals, canonical string, aliases
 	rec.Aliases = dedupe(append(rec.Aliases, aliases...))
 	if canonical != "" && canonical != rec.ID {
 		rec.Aliases = dedupe(append(rec.Aliases, canonical))
+	}
+	// Keep the friendly name current. The label is local only: it is never
+	// sent to the server, and the SSID itself is still hashed everywhere else.
+	if label != "" && label != "Wired network" {
+		rec.Name = label
+	} else if rec.Name == "" {
+		rec.Name = label
 	}
 }
 
