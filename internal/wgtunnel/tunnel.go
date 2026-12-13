@@ -43,6 +43,10 @@ type Options struct {
 	Fallback string
 	// ResolveTimeout bounds one DoH lookup. Tests shorten it.
 	ResolveTimeout time.Duration
+	// UpgradeTimeout bounds TCP/TLS/WebSocket handshake. Tests shorten it.
+	UpgradeTimeout time.Duration
+	// ReconnectDelay waits before redialing after a dropped session. Tests shorten it.
+	ReconnectDelay time.Duration
 	// Plain disables TLS. It exists so tests can run against a local server
 	// without certificates; production never sets it.
 	Plain bool
@@ -69,6 +73,12 @@ func (o Options) withDefaults() Options {
 	}
 	if o.ResolveTimeout <= 0 {
 		o.ResolveTimeout = 8 * time.Second
+	}
+	if o.UpgradeTimeout <= 0 {
+		o.UpgradeTimeout = 15 * time.Second
+	}
+	if o.ReconnectDelay <= 0 {
+		o.ReconnectDelay = time.Second
 	}
 	return o
 }
@@ -206,22 +216,35 @@ func (t *Tunnel) sessionLoop(ctx context.Context, conn *net.UDPConn) {
 		t.connected.Store(true)
 		t.log.Printf("relay: connected to %s%s", t.opts.Host, t.opts.Path)
 
+		sessCtx, sessCancel := context.WithCancel(ctx)
 		errCh := make(chan error, 2)
-		go func() { errCh <- t.writeSession(ctx, sess.conn) }()
-		go func() { errCh <- t.readSession(ctx, sess) }()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errCh <- t.writeSession(sessCtx, sess.conn)
+		}()
+		go func() {
+			defer wg.Done()
+			errCh <- t.readSession(sessCtx, sess)
+		}()
 		select {
 		case <-ctx.Done():
+			sessCancel()
 			sess.conn.Close()
+			wg.Wait()
 			t.connected.Store(false)
 			return
 		case err := <-errCh:
+			sessCancel()
 			sess.conn.Close()
+			wg.Wait()
 			t.connected.Store(false)
 			t.log.Printf("relay: session ended: %v", err)
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Second):
+			case <-time.After(t.opts.ReconnectDelay):
 			}
 		}
 	}
@@ -239,11 +262,22 @@ func (t *Tunnel) writeSession(ctx context.Context, conn net.Conn) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case payload := <-t.out:
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if err := WriteFrame(conn, payload); err != nil {
 				return err
 			}
 		case <-heartbeat.C:
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			// An empty frame keeps the connection alive through NAT and any
 			// proxy that drops idle upgrades.
 			if err := WriteFrame(conn, nil); err != nil {
@@ -285,12 +319,14 @@ func (t *Tunnel) dial(ctx context.Context) (session, bool, error) {
 	if err != nil {
 		return session{}, false, err
 	}
-	raw, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(addr, t.opts.Port))
+	attemptCtx, cancel := context.WithTimeout(ctx, t.opts.UpgradeTimeout)
+	defer cancel()
+	raw, err := (&net.Dialer{Timeout: t.opts.UpgradeTimeout}).DialContext(attemptCtx, "tcp", net.JoinHostPort(addr, t.opts.Port))
 	if err != nil {
 		return session{}, false, err
 	}
 	if t.opts.Plain {
-		sess, uerr := upgradeConn(raw, t.opts.Host, t.opts.Path)
+		sess, uerr := upgradeConn(attemptCtx, raw, t.opts.Host, t.opts.Path)
 		if uerr != nil {
 			raw.Close()
 			return session{}, false, uerr
@@ -303,7 +339,7 @@ func (t *Tunnel) dial(ctx context.Context) (session, bool, error) {
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"http/1.1"},
 	})
-	if herr := tc.HandshakeContext(ctx); herr != nil {
+	if herr := tc.HandshakeContext(attemptCtx); herr != nil {
 		raw.Close()
 		if !isUntrusted(herr) {
 			return session{}, false, herr
@@ -311,7 +347,9 @@ func (t *Tunnel) dial(ctx context.Context) (session, bool, error) {
 		// A filtering network that intercepts TLS presents a certificate the
 		// system store does not trust. WireGuard authenticates the peer, so the
 		// outer certificate only has to look like a session, not vouch for one.
-		raw2, derr := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(addr, t.opts.Port))
+		retryCtx, retryCancel := context.WithTimeout(ctx, t.opts.UpgradeTimeout)
+		defer retryCancel()
+		raw2, derr := (&net.Dialer{Timeout: t.opts.UpgradeTimeout}).DialContext(retryCtx, "tcp", net.JoinHostPort(addr, t.opts.Port))
 		if derr != nil {
 			return session{}, false, derr
 		}
@@ -321,18 +359,18 @@ func (t *Tunnel) dial(ctx context.Context) (session, bool, error) {
 			InsecureSkipVerify: true,
 			NextProtos:         []string{"http/1.1"},
 		})
-		if herr2 := tc2.HandshakeContext(ctx); herr2 != nil {
+		if herr2 := tc2.HandshakeContext(retryCtx); herr2 != nil {
 			raw2.Close()
 			return session{}, false, fmt.Errorf("tls: %v (without verification: %v)", herr, herr2)
 		}
-		sess, uerr := upgradeConn(tc2, t.opts.Host, t.opts.Path)
+		sess, uerr := upgradeConn(retryCtx, tc2, t.opts.Host, t.opts.Path)
 		if uerr != nil {
 			tc2.Close()
 			return session{}, false, uerr
 		}
 		return sess, true, nil
 	}
-	sess, uerr := upgradeConn(tc, t.opts.Host, t.opts.Path)
+	sess, uerr := upgradeConn(attemptCtx, tc, t.opts.Host, t.opts.Path)
 	if uerr != nil {
 		tc.Close()
 		return session{}, false, uerr
@@ -340,12 +378,32 @@ func (t *Tunnel) dial(ctx context.Context) (session, bool, error) {
 	return sess, false, nil
 }
 
-func upgradeConn(conn net.Conn, host, path string) (session, error) {
+func upgradeConn(ctx context.Context, conn net.Conn, host, path string) (session, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return session{}, err
+		}
+	}
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
 	if _, err := conn.Write([]byte(UpgradeRequest(host, path))); err != nil {
+		stopWatch()
 		return session{}, err
 	}
 	br := bufio.NewReader(conn)
 	if err := ReadUpgradeResponse(br); err != nil {
+		stopWatch()
+		return session{}, err
+	}
+	if !stopWatch() {
+		_ = conn.Close()
+		if err := ctx.Err(); err != nil {
+			return session{}, err
+		}
+		return session{}, context.Canceled
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return session{}, err
 	}
 	return session{conn: conn, br: br}, nil
