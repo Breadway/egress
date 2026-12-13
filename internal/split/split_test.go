@@ -1316,7 +1316,7 @@ func TestShareableBlocks(t *testing.T) {
 	p.Entries["allowed.test"] = DomainEntry{State: StateAllowed}
 	p.Entries["pinned.test"] = DomainEntry{State: StateBlocked, Evidence: EvidenceIPRejected}
 	ov := Overrides{Allow: map[string]bool{"pinned.test": true}}
-	got := shareableBlocks(p, ov)
+	got := shareableBlocks(p, ov, time.Now())
 	if len(got) != 2 || got[0].domain != "keep.test" || got[1].domain != "keep2.test" {
 		t.Fatalf("shareable blocks = %+v", got)
 	}
