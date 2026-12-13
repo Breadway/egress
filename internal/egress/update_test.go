@@ -295,3 +295,233 @@ func TestFailedReleaseBacksOff(t *testing.T) {
 		t.Fatalf("applied release %q err %v", applied, err)
 	}
 }
+
+type updateFakePlatform struct {
+	installFake
+	startErr      error
+	stopErr       error
+	serviceActive bool
+}
+
+func (f *updateFakePlatform) StartService() error {
+	f.startCalls++
+	return f.startErr
+}
+
+func (f *updateFakePlatform) StopService() error {
+	f.stopCalls++
+	return f.stopErr
+}
+
+func (f *updateFakePlatform) ServiceActive() bool {
+	return f.serviceActive
+}
+
+func TestUnixUpdateRollbackOutcomes(t *testing.T) {
+	cases := []struct {
+		name           string
+		removeBackup   bool
+		verifyErr      error
+		startErr       error
+		serviceActive  bool
+		wantRecovered  bool
+		wantContain    []string
+		wantNotContain []string
+	}{
+		{
+			name:          "successful rollback",
+			serviceActive: true,
+			wantRecovered: true,
+			wantContain:   []string{"install failed", "previous binary restored and service active"},
+		},
+		{
+			name:           "restore failure",
+			removeBackup:   true,
+			serviceActive:  true,
+			wantContain:    []string{"install failed", "binary restore failed", "service active"},
+			wantNotContain: []string{"previous binary restored"},
+		},
+		{
+			name:           "restored binary fails verification",
+			verifyErr:      errors.New("exec format error"),
+			serviceActive:  true,
+			wantContain:    []string{"install failed", "restored binary failed verification", "service active"},
+			wantNotContain: []string{"previous binary restored"},
+		},
+		{
+			name:           "restart failure",
+			startErr:       errors.New("systemd unit failed"),
+			serviceActive:  false,
+			wantContain:    []string{"install failed", "binary restored and verified", "service restart failed"},
+			wantNotContain: []string{"previous binary restored"},
+		},
+		{
+			name:           "service inactive after restart",
+			serviceActive:  false,
+			wantContain:    []string{"install failed", "binary restored and verified", "service is not active"},
+			wantNotContain: []string{"previous binary restored"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			exe := filepath.Join(dir, "egress")
+			staged := filepath.Join(dir, "staged")
+			if err := os.WriteFile(exe, []byte("old-bin"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(staged, []byte("new-bin"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			plat := &updateFakePlatform{startErr: tc.startErr, serviceActive: tc.serviceActive}
+			err := applyUnixUpdate(staged, exe, false, plat,
+				func(bin string, args []string) error {
+					if err := os.WriteFile(exe, []byte("broken-new-bin"), 0755); err != nil {
+						return err
+					}
+					if tc.removeBackup {
+						_ = os.Remove(exe + ".prev")
+					}
+					return errors.New("install boom")
+				},
+				func(path string) error {
+					return tc.verifyErr
+				},
+			)
+			if err == nil {
+				t.Fatal("expected error from failed install")
+			}
+			msg := err.Error()
+			for _, want := range tc.wantContain {
+				if !strings.Contains(msg, want) {
+					t.Errorf("err %q missing %q", msg, want)
+				}
+			}
+			for _, bad := range tc.wantNotContain {
+				if strings.Contains(msg, bad) {
+					t.Errorf("err %q must not contain %q", msg, bad)
+				}
+			}
+			gotBytes, _ := os.ReadFile(exe)
+			if tc.wantRecovered && string(gotBytes) != "old-bin" {
+				t.Errorf("restored binary = %q, want old-bin", gotBytes)
+			}
+		})
+	}
+}
+
+func TestWindowsUpdateRollbackOutcomes(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "update-state.json")
+	oldState := updateStateFile
+	updateStateFile = func() string { return statePath }
+	defer func() { updateStateFile = oldState }()
+
+	cases := []struct {
+		name           string
+		installErr     error
+		firstVerifyErr error
+		restoreErr     error
+		postVerifyErr  error
+		startErr       error
+		serviceActive  bool
+		wantContain    []string
+		wantNotContain []string
+	}{
+		{
+			name:          "successful rollback after install failure",
+			installErr:    errors.New("install boom"),
+			serviceActive: true,
+			wantContain:   []string{"install failed", "previous binary restored and service active"},
+		},
+		{
+			name:           "restore failure after install failure",
+			installErr:     errors.New("install boom"),
+			restoreErr:     errors.New("access denied"),
+			serviceActive:  true,
+			wantContain:    []string{"install failed", "binary restore failed", "access denied"},
+			wantNotContain: []string{"previous binary restored"},
+		},
+		{
+			name:           "restart failure after install failure",
+			installErr:     errors.New("install boom"),
+			startErr:       errors.New("schtasks failed"),
+			serviceActive:  false,
+			wantContain:    []string{"install failed", "binary restored and verified", "service restart failed"},
+			wantNotContain: []string{"previous binary restored"},
+		},
+		{
+			name:           "restart failure after post-install verification failure",
+			firstVerifyErr: errors.New("defender blocked"),
+			startErr:       errors.New("schtasks failed"),
+			serviceActive:  false,
+			wantContain:    []string{"updated binary does not run", "binary restored and verified", "service restart failed"},
+			wantNotContain: []string{"previous binary restored"},
+		},
+		{
+			name:           "service inactive after post-install verification failure",
+			firstVerifyErr: errors.New("defender blocked"),
+			serviceActive:  false,
+			wantContain:    []string{"updated binary does not run", "binary restored and verified", "service is not active"},
+			wantNotContain: []string{"previous binary restored"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			installed := filepath.Join(dir, "egress.exe")
+			staged := filepath.Join(dir, "staged.exe")
+			if err := os.WriteFile(installed, []byte("old-exe"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(staged, []byte("new-exe"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			plat := &updateFakePlatform{startErr: tc.startErr, serviceActive: tc.serviceActive}
+			var logs []string
+			verifyCalls := 0
+			err := applyWindowsUpdate(staged, installed, "", "sha-test", false, plat,
+				func(string, []string) error { return tc.installErr },
+				func(backup, dst string) error {
+					if tc.restoreErr != nil {
+						return tc.restoreErr
+					}
+					return copyExecutable(backup, dst)
+				},
+				func(backup, dst string) error {
+					if tc.restoreErr != nil {
+						return tc.restoreErr
+					}
+					return copyExecutable(backup, dst)
+				},
+				func(string) error {
+					verifyCalls++
+					if tc.firstVerifyErr != nil && verifyCalls == 1 {
+						return tc.firstVerifyErr
+					}
+					return tc.postVerifyErr
+				},
+				func(_, msg string) { logs = append(logs, msg) },
+				nil,
+			)
+			if err == nil {
+				t.Fatal("expected rollback error")
+			}
+			msg := err.Error()
+			for _, want := range tc.wantContain {
+				if !strings.Contains(msg, want) {
+					t.Errorf("err %q missing %q", msg, want)
+				}
+			}
+			for _, bad := range tc.wantNotContain {
+				if strings.Contains(msg, bad) {
+					t.Errorf("err %q must not contain %q", msg, bad)
+				}
+				for _, l := range logs {
+					if strings.Contains(l, bad) {
+						t.Errorf("winlog %q must not contain %q", l, bad)
+					}
+				}
+			}
+		})
+	}
+}
