@@ -8,6 +8,14 @@ import (
 	"strings"
 )
 
+// ReadLinkSignals reads the cheap strong link signals for iface and gateway.
+func ReadLinkSignals(iface, gateway string) LinkSignals {
+	return LinkSignals{
+		SSID:       SSID(iface),
+		GatewayMAC: darwinGatewayMAC(gateway),
+	}
+}
+
 // ReadNetworkSignals collects the macOS network picture for netid.
 func ReadNetworkSignals(iface, gateway string) NetworkSignals {
 	s := NetworkSignals{

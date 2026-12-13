@@ -2,6 +2,11 @@
 
 package platform
 
+// ReadLinkSignals is a best-effort fallback on unsupported platforms.
+func ReadLinkSignals(string, string) LinkSignals {
+	return LinkSignals{}
+}
+
 // ReadNetworkSignals is a best-effort fallback on unsupported platforms.
 func ReadNetworkSignals(iface, gateway string) NetworkSignals {
 	return NetworkSignals{

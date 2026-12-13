@@ -341,3 +341,32 @@ func TestProbeVerifyIgnoresInconclusive(t *testing.T) {
 		t.Fatal("an inconclusive probe must not block the merge")
 	}
 }
+
+func TestStoreAliasVerifyRejectsDifferentGatewayMAC(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.Resolve(Raw{
+		SSID:       "Guest",
+		GatewayIP:  "192.168.1.1",
+		GatewayMAC: "aa:bb:cc:dd:ee:01",
+		Subnet:     "192.168.1.0/24",
+	}, []string{"unknown|192.168.1.1", "Guest|192.168.1.1"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Resolve(Raw{
+		SSID:       "Guest",
+		GatewayIP:  "192.168.1.1",
+		GatewayMAC: "aa:bb:cc:dd:ee:02",
+		Subnet:     "192.168.1.0/24",
+	}, []string{"unknown|192.168.1.1", "Guest|192.168.1.1"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ID == first.ID {
+		t.Fatalf("different gateway MACs merged via shared gateway alias: %q", second.ID)
+	}
+}

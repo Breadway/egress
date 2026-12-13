@@ -11,15 +11,23 @@ import (
 )
 
 // currentNetwork resolves the platform signals to a canonical network ID. The
-// result is cached because the same interface and gateway answer the same
-// identity, and the portal probe should not run on every supervisor tick.
+// result is cached briefly to avoid repeating portal/active probes on every
+// supervisor tick, and invalidated immediately when the link's SSID or gateway
+// MAC changes even if the interface and gateway IP stay the same.
 func currentNetwork(iface, gateway string) (string, netid.Record) {
+	link := readLinkSignals(iface, gateway)
+	linkSSID := netid.Normalize(netid.KindSSID, link.SSID)
+	linkMAC := netid.Normalize(netid.KindGatewayMAC, link.GatewayMAC)
+
 	networkMu.Lock()
 	defer networkMu.Unlock()
+	now := networkNow()
 	if iface == networkIface && gateway == networkGateway && networkID != "" {
-		return networkID, networkRecord
+		if linkSSID == networkSSID && linkMAC == networkGatewayMAC && now.Sub(networkCachedAt) < networkCacheTTL {
+			return networkID, networkRecord
+		}
 	}
-	rawSignals := sysplatform.ReadNetworkSignals(iface, gateway)
+	rawSignals := readNetworkSignals(iface, gateway)
 	raw := netid.Raw{
 		SSID:         rawSignals.SSID,
 		DNSSuffix:    rawSignals.DNSSuffix,
@@ -29,6 +37,14 @@ func currentNetwork(iface, gateway string) (string, netid.Record) {
 		Captive:      rawSignals.Captive,
 		DNSResolvers: rawSignals.DNSResolvers,
 		GatewayIP:    rawSignals.GatewayIP,
+	}
+	resolvedSSID := netid.Normalize(netid.KindSSID, rawSignals.SSID)
+	if resolvedSSID == "" {
+		resolvedSSID = linkSSID
+	}
+	resolvedMAC := netid.Normalize(netid.KindGatewayMAC, rawSignals.GatewayMAC)
+	if resolvedMAC == "" {
+		resolvedMAC = linkMAC
 	}
 	// Aliases are the keys older clients used for this gateway. They exist to
 	// find an existing profile and to ask the server to merge its shared feed;
@@ -44,6 +60,7 @@ func currentNetwork(iface, gateway string) (string, netid.Record) {
 			aliases = append(aliases, legacySSIDKey)
 		}
 	}
+	profileDir := networkProfileDir()
 	// A link with no strong anchor, or one whose strong signals cannot produce
 	// an ID (an SSID with no gateway or separator yet), must not create a
 	// stored identity. Keep the old key, which is at least stable per gateway.
@@ -51,10 +68,11 @@ func currentNetwork(iface, gateway string) (string, netid.Record) {
 	if !sig.StrongAnchor() || sig.CanonicalID() == "" {
 		fallback := split.NetworkKey(rawSignals.SSID, gateway)
 		networkIface, networkGateway = iface, gateway
+		networkSSID, networkGatewayMAC, networkCachedAt = resolvedSSID, resolvedMAC, now
 		networkID, networkRecord = fallback, netid.Record{ID: fallback, Aliases: aliases}
 		return fallback, networkRecord
 	}
-	store, err := netid.Open(split.ProfileDir())
+	store, err := netid.Open(profileDir)
 	if err == nil {
 		verifier := netid.ProbeVerify(probeNetwork(iface))
 		rec, rerr := store.Resolve(raw, aliases, verifier)
@@ -62,9 +80,10 @@ func currentNetwork(iface, gateway string) (string, netid.Record) {
 		// written, as in the per-user proxy reading the system directory.
 		if rec.ID != "" {
 			networkIface, networkGateway = iface, gateway
+			networkSSID, networkGatewayMAC, networkCachedAt = resolvedSSID, resolvedMAC, now
 			networkID, networkRecord = rec.ID, rec
 			if gateway != "" {
-				split.MigrateLegacyProfile(split.ProfileDir(), rec.ID, "unknown|"+gateway, legacySSIDKey)
+				split.MigrateLegacyProfile(profileDir, rec.ID, "unknown|"+gateway, legacySSIDKey)
 			}
 			if rerr == nil {
 				_ = store.SetProbes(rec.ID, probeExpectations(rec.ID))
@@ -81,9 +100,22 @@ func currentNetwork(iface, gateway string) (string, netid.Record) {
 		fallback = split.NetworkKey(rawSignals.SSID, gateway)
 	}
 	networkIface, networkGateway = iface, gateway
+	networkSSID, networkGatewayMAC, networkCachedAt = resolvedSSID, resolvedMAC, now
 	networkID = fallback
 	networkRecord = netid.Record{ID: fallback, Aliases: aliases}
 	return fallback, networkRecord
+}
+
+func resetNetworkCache() {
+	networkMu.Lock()
+	defer networkMu.Unlock()
+	networkIface = ""
+	networkGateway = ""
+	networkSSID = ""
+	networkGatewayMAC = ""
+	networkCachedAt = time.Time{}
+	networkID = ""
+	networkRecord = netid.Record{}
 }
 
 // probeNetwork checks a saved expectation over the direct path. Inconclusive
@@ -110,7 +142,7 @@ func probeNetwork(iface string) func(string) (bool, bool) {
 // probeExpectations takes a few blocked domains from the saved profile so the
 // next resolve can verify that a fuzzy match is really this network.
 func probeExpectations(network string) []netid.Probe {
-	profile, err := split.LoadProfile(split.ProfilePath(network), network)
+	profile, err := split.LoadProfile(split.ProfilePathIn(networkProfileDir(), network), network)
 	if err != nil {
 		return nil
 	}
@@ -128,9 +160,18 @@ func probeExpectations(network string) []netid.Probe {
 }
 
 var (
-	networkMu      sync.Mutex
-	networkIface   string
-	networkGateway string
-	networkID      string
-	networkRecord  netid.Record
+	readNetworkSignals = sysplatform.ReadNetworkSignals
+	readLinkSignals    = sysplatform.ReadLinkSignals
+	networkCacheTTL    = time.Minute
+	networkNow         = time.Now
+	networkProfileDir  = split.ProfileDir
+
+	networkMu         sync.Mutex
+	networkIface      string
+	networkGateway    string
+	networkSSID       string
+	networkGatewayMAC string
+	networkCachedAt   time.Time
+	networkID         string
+	networkRecord     netid.Record
 )

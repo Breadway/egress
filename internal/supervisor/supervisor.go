@@ -87,7 +87,8 @@ type Supervisor struct {
 
 	// split, when set, learns blocked domains from DNS and routes only those
 	// destinations into the tunnel.
-	Split *split.Controller
+	Split        *split.Controller
+	splitNetwork string
 
 	// hubDERP attaches a relay link to the hub and returns the local UDP
 	// address WireGuard should use plus a function that closes it. The
@@ -218,9 +219,31 @@ func (s *Supervisor) networkKey() (string, []string) {
 func (s *Supervisor) setSplitNetwork() {
 	network, aliases := s.networkKey()
 	if s.Split != nil {
-		s.Split.SetNetworkAliases(aliases)
-		s.Split.SetNetwork(network, s.Iface)
+		s.splitNetwork = network
+		s.Split.SwitchNetwork(network, s.Iface, aliases)
 	}
+}
+
+// refreshIdentity switches the split profile when strong network identity
+// signals change without a change in the best default route (for example moving
+// between two Wi-Fi networks that reuse the same interface and gateway IP).
+func (s *Supervisor) refreshIdentity() bool {
+	if s.Split == nil {
+		return false
+	}
+	network, aliases := s.networkKey()
+	if network == "" || network == s.splitNetwork {
+		return false
+	}
+	s.splitNetwork = network
+	s.Split.SwitchNetwork(network, s.Iface, aliases)
+	if s.resolver != nil {
+		s.resolver.CloseIdle()
+	}
+	s.dnsWedgeSince = time.Time{}
+	s.lastDNSRecovery = time.Time{}
+	s.log.Printf("network identity changed: interface %s, gateway %s, profile %s", s.Iface, s.Gateway, network)
+	return true
 }
 
 func (s *Supervisor) Run(ctx context.Context) error {
@@ -228,8 +251,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	go func() { errCh <- s.resolver.Serve(ctx) }()
 	if s.Split != nil {
 		network, aliases := s.networkKey()
-		s.Split.SetNetworkAliases(aliases)
-		s.Split.SetNetwork(network, s.Iface)
+		s.splitNetwork = network
+		s.Split.SwitchNetwork(network, s.Iface, aliases)
 		s.resolver.SetObserver(func(domain string, ips []net.IP, ttl time.Duration) {
 			s.Split.HandleAnswer(domain, ips, ttl)
 		})
@@ -353,6 +376,13 @@ func (s *Supervisor) loop(ctx context.Context) error {
 					s.log.Printf("routes changed, best still %s via %s (%d candidates)",
 						routes[0].Iface, routes[0].Gateway, len(routes))
 				}
+			}
+		}
+		if !changed && s.refreshIdentity() {
+			changed = true
+			failures = 0
+			if state == pathWebSocket {
+				lastTrial = time.Time{}
 			}
 		}
 
@@ -556,9 +586,10 @@ func (s *Supervisor) dnsLoop(ctx context.Context) error {
 
 		health.FlushPendingReport()
 
+		bestChanged := false
 		if routes, err := s.plat.DefaultRoutes(); err == nil {
 			if !sameRouteSet(routes, s.routes) {
-				bestChanged := len(routes) == 0 || len(s.routes) == 0 ||
+				bestChanged = len(routes) == 0 || len(s.routes) == 0 ||
 					routes[0] != s.routes[0]
 				s.routes = routes
 				if bestChanged && len(routes) > 0 {
@@ -572,11 +603,17 @@ func (s *Supervisor) dnsLoop(ctx context.Context) error {
 					s.log.Printf("network changed: interface %s, gateway %s", s.Iface, s.Gateway)
 					s.dnsWedgeSince = time.Time{}
 					s.lastDNSRecovery = time.Time{}
+					if s.Split != nil {
+						s.setSplitNetwork()
+					}
 				} else if len(routes) > 0 {
 					s.log.Printf("routes changed, best still %s via %s (%d candidates)",
 						routes[0].Iface, routes[0].Gateway, len(routes))
 				}
 			}
+		}
+		if !bestChanged {
+			s.refreshIdentity()
 		}
 
 		if time.Since(lastDNSCheck) >= core.DNSCheckEvery {

@@ -365,6 +365,10 @@ func aliasVerify(rec Record, sig Signals) bool {
 	if a != "" && b != "" && a != b {
 		return false
 	}
+	macA, macB := rec.Signals[KindGatewayMAC], sig.Hashes[KindGatewayMAC]
+	if macA != "" && macB != "" && macA != macB {
+		return false
+	}
 	return true
 }
 
