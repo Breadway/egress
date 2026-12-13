@@ -224,6 +224,9 @@ func runExitServe(ctx context.Context, opts exitServeOptions) error {
 	announce := time.NewTicker(4 * time.Minute)
 	defer announce.Stop()
 	for {
+		if slots != nil && relay != nil {
+			slots.updateRegion(relay.Region())
+		}
 		if err := reconcileExitClients(ctx, opts.Dev, active, relay, slots, wgPort, links, opts.DERP); err != nil {
 			appLogger().Printf("exit: clients: %v", err)
 		}

@@ -65,6 +65,33 @@ func (m *exitSlotManager) ensure(client string) (*exitClientSlot, error) {
 	return slot, nil
 }
 
+// updateRegion follows the relay plan. Slots are per-client relay identities
+// and must land in the same region as the clients they serve, so a region move
+// closes them; the next reconcile recreates each from its persisted key.
+func (m *exitSlotManager) updateRegion(region string) {
+	if region == "" {
+		return
+	}
+	m.mu.Lock()
+	if region == m.region {
+		m.mu.Unlock()
+		return
+	}
+	m.region = region
+	slots := make([]*exitClientSlot, 0, len(m.slots))
+	for client, slot := range m.slots {
+		slots = append(slots, slot)
+		delete(m.slots, client)
+	}
+	m.mu.Unlock()
+	for _, slot := range slots {
+		if slot.cancel != nil {
+			slot.cancel()
+		}
+	}
+	m.log.Printf("exit: relay region moved to %s; slots reconnect there", region)
+}
+
 // announce tells the server which key belongs to which client. Repeating it is
 // idempotent and recovers the assignment after a server restart.
 func (m *exitSlotManager) announce(ctx context.Context) {
