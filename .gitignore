@@ -10,3 +10,5 @@ assets/*.msi
 __pycache__/
 bypass-server/bypass-server
 dnscloak/dnscloak
+/egress-enroll-agent
+socksrelay/socksrelay
