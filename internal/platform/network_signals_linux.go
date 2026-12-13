@@ -13,6 +13,14 @@ import (
 	"time"
 )
 
+// ReadLinkSignals reads the cheap strong link signals for iface and gateway.
+func ReadLinkSignals(iface, gateway string) LinkSignals {
+	return LinkSignals{
+		SSID:       SSID(iface),
+		GatewayMAC: gatewayMAC(gateway),
+	}
+}
+
 // ReadNetworkSignals collects the Linux network picture for netid.
 func ReadNetworkSignals(iface, gateway string) NetworkSignals {
 	s := NetworkSignals{

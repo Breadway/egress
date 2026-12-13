@@ -23,6 +23,13 @@ type NetworkSignals struct {
 	GatewayIP    string
 }
 
+// LinkSignals holds the cheap strong anchors used to detect a Wi-Fi or gateway
+// change without running captive-portal HTTP probes on every tick.
+type LinkSignals struct {
+	SSID       string
+	GatewayMAC string
+}
+
 // interfaceSubnet returns the interface's IPv4 network in CIDR form.
 func interfaceSubnet(iface string) string {
 	i, err := net.InterfaceByName(iface)

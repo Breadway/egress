@@ -220,25 +220,136 @@ func applyUpdate(base string, m update.Manifest, pub ed25519.PublicKey) (bool, e
 	}
 	defer os.Remove(tmpPath)
 
+	return false, applyUnixUpdate(tmpPath, exe, split.Enabled(), newPlatform(), runInstallCommand, runInstalled)
+}
+
+func runInstallCommand(bin string, args []string) error {
+	cmd := exec.Command(bin, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func applyUnixUpdate(tmpPath, exe string, splitMode bool, plat platform, installFn func(string, []string) error, verifyFn func(string) error) error {
 	// Keep a backup so a broken release can be rolled back without a second
 	// network round trip.
 	backup := exe + ".prev"
 	if err := copyExecutable(exe, backup); err != nil {
-		return false, fmt.Errorf("back up current binary: %w", err)
+		return fmt.Errorf("back up current binary: %w", err)
 	}
 	installArgs := []string{"install", "--keep-config"}
-	if split.Enabled() {
+	if splitMode {
 		installArgs = append(installArgs, "--split")
 	}
-	cmd := exec.Command(tmpPath, installArgs...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		_ = copyExecutable(backup, exe)
-		_ = newPlatform().StartService()
-		return false, fmt.Errorf("install failed, previous binary restored: %w", err)
+	if err := installFn(tmpPath, installArgs); err != nil {
+		out := performRollback(rollbackOps{
+			restore:       func() error { return copyExecutable(backup, exe) },
+			verify:        func() error { return verifyFn(exe) },
+			startService:  plat.StartService,
+			serviceActive: plat.ServiceActive,
+		})
+		return formatRollbackError("install failed", err, out)
 	}
-	return false, nil
+	if verr := verifyFn(exe); verr != nil {
+		out := performRollback(rollbackOps{
+			restore:       func() error { return copyExecutable(backup, exe) },
+			verify:        func() error { return verifyFn(exe) },
+			startService:  plat.StartService,
+			serviceActive: plat.ServiceActive,
+		})
+		return formatRollbackError("updated binary failed verification", verr, out)
+	}
+	return nil
+}
+
+type rollbackOps struct {
+	stopBeforeRestore bool
+	stopService       func() error
+	restore           func() error
+	verify            func() error
+	startService      func() error
+	serviceActive     func() bool
+}
+
+type rollbackOutcome struct {
+	restored      bool
+	verified      bool
+	restarted     bool
+	serviceActive bool
+	restoreErr    error
+	verifyErr     error
+	startErr      error
+}
+
+func (o rollbackOutcome) recovered() bool {
+	return o.restored && o.verified && o.restarted && o.serviceActive
+}
+
+func performRollback(ops rollbackOps) rollbackOutcome {
+	var out rollbackOutcome
+	if ops.stopBeforeRestore && ops.stopService != nil {
+		_ = ops.stopService()
+	}
+	if ops.restore != nil {
+		if err := ops.restore(); err != nil {
+			out.restoreErr = err
+		} else {
+			out.restored = true
+			if ops.verify != nil {
+				if verr := ops.verify(); verr != nil {
+					out.verifyErr = verr
+				} else {
+					out.verified = true
+				}
+			} else {
+				out.verified = true
+			}
+		}
+	}
+	if ops.startService != nil {
+		if err := ops.startService(); err != nil {
+			out.startErr = err
+		} else {
+			out.restarted = true
+		}
+	} else {
+		out.restarted = true
+	}
+	if ops.serviceActive != nil {
+		out.serviceActive = ops.serviceActive()
+	} else {
+		out.serviceActive = out.restarted
+	}
+	return out
+}
+
+func formatRollbackError(prefix string, triggerErr error, out rollbackOutcome) error {
+	if out.recovered() {
+		return fmt.Errorf("%s, previous binary restored and service active: %w", prefix, triggerErr)
+	}
+	var restoreMsg string
+	switch {
+	case out.restoreErr != nil:
+		restoreMsg = fmt.Sprintf("binary restore failed: %v", out.restoreErr)
+	case out.verifyErr != nil:
+		restoreMsg = fmt.Sprintf("restored binary failed verification: %v", out.verifyErr)
+	case out.restored && out.verified:
+		restoreMsg = "binary restored and verified"
+	default:
+		restoreMsg = "binary not restored"
+	}
+	var restartMsg string
+	switch {
+	case out.startErr != nil:
+		restartMsg = fmt.Sprintf("service restart failed: %v", out.startErr)
+	case !out.restarted:
+		restartMsg = "service did not restart"
+	case !out.serviceActive:
+		restartMsg = "service is not active after restart"
+	default:
+		restartMsg = "service active"
+	}
+	return fmt.Errorf("%s (%v); %s; %s", prefix, triggerErr, restoreMsg, restartMsg)
 }
 
 // downloadRelease fetches, verifies and returns a verified release binary in a

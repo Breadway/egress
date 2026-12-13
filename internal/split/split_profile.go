@@ -17,8 +17,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -113,36 +116,54 @@ type splitReport struct {
 	Protocols []splitProtocolReport `json:"protocols,omitempty"`
 }
 
+type queuedReport struct {
+	network    string
+	aliases    []string
+	domains    map[string]Evidence
+	protocols  []splitProtocolReport
+	protoDirty bool
+}
+
+type feedSnapshot struct {
+	gen     uint64
+	network string
+	aliases []string
+}
+
 // splitReporter batches newly blocked domains and shares the merged feed.
 // Reporting is limited to domains this device classified as blocked; no
 // requests, timestamps or browsing history leave the machine.
 type splitReporter struct {
-	mu       sync.Mutex
-	feedMu   sync.Mutex
-	device   string
-	network  string
-	aliases  []string
-	dir      string
-	queue    map[string]Evidence
-	client   *http.Client
-	log      *log.Logger
-	disabled bool
+	mu           sync.Mutex
+	feedMu       sync.Mutex
+	device       string
+	network      string
+	aliases      []string
+	generation   uint64
+	dir          string
+	buckets      map[uint64]*queuedReport
+	client       *http.Client
+	log          *log.Logger
+	disabled     bool
+	shareEnabled atomic.Bool
 
-	// protocols is what this device last observed about outbound protocols;
-	// protocolsDirty is set when they have not been shared yet.
-	protocols      []splitProtocolReport
-	protocolsDirty bool
 	// refreshFunc receives due-site jobs leased by the server.
-	refreshFunc func([]feedDomain)
+	refreshFunc    func([]feedDomain)
+	refreshGenFunc func(uint64, string, []string, []feedDomain)
 
 	// test hooks
-	seedURL    string
-	reportURL  string
-	mergeFunc  func([]feedDomain, []feedProtocol)
-	exitsFunc  func([]DirectExit)
-	assignFunc func(map[string]string)
-	servedFunc func(map[string]string)
-	hubKeyFunc func(string)
+	seedURL       string
+	reportURL     string
+	mergeFunc     func([]feedDomain, []feedProtocol)
+	mergeGenFunc  func(uint64, []feedDomain, []feedProtocol)
+	exitsFunc     func([]DirectExit)
+	exitsGenFunc  func(uint64, []DirectExit)
+	assignFunc    func(map[string]string)
+	assignGenFunc func(uint64, map[string]string)
+	servedFunc    func(map[string]string)
+	servedGenFunc func(uint64, map[string]string)
+	hubKeyFunc    func(string)
+	hubKeyGenFunc func(uint64, string)
 }
 
 func newSplitReporter(network, dir string, logger *log.Logger) *splitReporter {
@@ -153,7 +174,7 @@ func newSplitReporter(network, dir string, logger *log.Logger) *splitReporter {
 		device:  deviceIDAt(dir),
 		dir:     dir,
 		network: network,
-		queue:   map[string]Evidence{},
+		buckets: map[uint64]*queuedReport{},
 		client: &http.Client{
 			Timeout: splitHTTPTimeout,
 			Transport: &http.Transport{
@@ -164,11 +185,32 @@ func newSplitReporter(network, dir string, logger *log.Logger) *splitReporter {
 		seedURL:   splitSeedURL,
 		reportURL: splitReportURL,
 	}
+	r.shareEnabled.Store(true)
 	if _, err := os.Stat(filepath.Join(dir, "split-no-report")); err == nil {
 		r.disabled = true
+		r.shareEnabled.Store(false)
 		r.log.Printf("split: reporting disabled by split-no-report")
 	}
 	return r
+}
+
+func (r *splitReporter) canShare() bool {
+	return !r.disabled && r.shareEnabled.Load()
+}
+
+// SetSharing enables or disables outbound reporting. Disabling discards any
+// pending observations so nothing queued before opt-out is uploaded later.
+func (r *splitReporter) SetSharing(on bool) {
+	if r.disabled {
+		r.shareEnabled.Store(false)
+		return
+	}
+	r.shareEnabled.Store(on)
+	if !on {
+		r.mu.Lock()
+		r.buckets = map[uint64]*queuedReport{}
+		r.mu.Unlock()
+	}
 }
 
 func (r *splitReporter) SetNetwork(network string) {
@@ -178,12 +220,27 @@ func (r *splitReporter) SetNetwork(network string) {
 		return
 	}
 	r.network = network
+	r.generation++
 }
 
-// SetAliases converts legacy keys to feed IDs and remembers them for the next
-// report and feed fetch. Legacy gateway keys are kept ahead of older canonical
-// IDs, and the list is capped to the server's merge limit.
-func (r *splitReporter) SetAliases(aliases []string) {
+func (r *splitReporter) SetNetworkContext(network string, aliases []string, gen uint64) {
+	merged := normalizeAliases(aliases)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	netChanged := network != r.network
+	if !netChanged && gen <= r.generation && slices.Equal(r.aliases, merged) {
+		return
+	}
+	r.network = network
+	r.aliases = merged
+	if gen > r.generation {
+		r.generation = gen
+	} else if netChanged {
+		r.generation++
+	}
+}
+
+func normalizeAliases(aliases []string) []string {
 	seen := map[string]bool{}
 	ids := make([]string, 0, len(aliases))
 	legacy := make([]string, 0, len(aliases))
@@ -208,13 +265,51 @@ func (r *splitReporter) SetAliases(aliases []string) {
 	if len(merged) > maxAliases {
 		merged = merged[:maxAliases]
 	}
+	return merged
+}
+
+// SetAliases converts legacy keys to feed IDs and remembers them for the next
+// report and feed fetch. Legacy gateway keys are kept ahead of older canonical
+// IDs, and the list is capped to the server's merge limit.
+func (r *splitReporter) SetAliases(aliases []string) {
+	merged := normalizeAliases(aliases)
 	r.mu.Lock()
 	r.aliases = merged
+	if b := r.buckets[r.generation]; b != nil {
+		b.aliases = append([]string(nil), merged...)
+	}
 	r.mu.Unlock()
 }
 
+func (r *splitReporter) bucketLocked(gen uint64, network string, aliases []string) *queuedReport {
+	if r.buckets == nil {
+		r.buckets = map[uint64]*queuedReport{}
+	}
+	b, ok := r.buckets[gen]
+	if !ok {
+		b = &queuedReport{
+			network: network,
+			aliases: append([]string(nil), aliases...),
+			domains: map[string]Evidence{},
+		}
+		r.buckets[gen] = b
+		if len(r.buckets) > 8 {
+			oldest := ^uint64(0)
+			for k := range r.buckets {
+				if k != gen && k < oldest {
+					oldest = k
+				}
+			}
+			if oldest != ^uint64(0) {
+				delete(r.buckets, oldest)
+			}
+		}
+	}
+	return b
+}
+
 func (r *splitReporter) Report(domain string, evidence Evidence) {
-	if r.disabled {
+	if !r.canShare() {
 		return
 	}
 	domain = core.NormalizeDomain(domain)
@@ -223,16 +318,57 @@ func (r *splitReporter) Report(domain string, evidence Evidence) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.queue) >= splitQueueMax {
+	if !r.canShare() {
 		return
 	}
-	r.queue[domain] = evidence
+	b := r.bucketLocked(r.generation, r.network, r.aliases)
+	if len(b.domains) >= splitQueueMax {
+		return
+	}
+	b.domains[domain] = evidence
+}
+
+func (r *splitReporter) ReportGen(gen uint64, domain string, evidence Evidence) bool {
+	if !r.canShare() {
+		return false
+	}
+	domain = core.NormalizeDomain(domain)
+	if domain == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.canShare() || gen != r.generation {
+		return false
+	}
+	b := r.bucketLocked(r.generation, r.network, r.aliases)
+	if len(b.domains) >= splitQueueMax {
+		return true
+	}
+	b.domains[domain] = evidence
+	return true
 }
 
 func (r *splitReporter) pending() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.queue)
+	total := 0
+	for _, b := range r.buckets {
+		total += len(b.domains)
+	}
+	return total
+}
+
+func (r *splitReporter) pendingFor(network string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	total := 0
+	for _, b := range r.buckets {
+		if b.network == network {
+			total += len(b.domains)
+		}
+	}
+	return total
 }
 
 const (
@@ -256,7 +392,9 @@ func (r *splitReporter) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			_ = r.flush(ctx)
+			if r.canShare() {
+				_ = r.flush(ctx)
+			}
 		}
 	}
 }
@@ -289,26 +427,75 @@ func (r *splitReporter) feedLoop(ctx context.Context) {
 }
 
 func (r *splitReporter) flush(ctx context.Context) error {
-	r.mu.Lock()
-	if len(r.queue) == 0 && !r.protocolsDirty {
+	if !r.canShare() {
+		r.mu.Lock()
+		r.buckets = map[uint64]*queuedReport{}
 		r.mu.Unlock()
 		return nil
 	}
-	network := r.network
-	device := r.device
-	aliases := append([]string(nil), r.aliases...)
-	batch := make([]splitDomainReport, 0, len(r.queue))
-	for domain, evidence := range r.queue {
-		batch = append(batch, splitDomainReport{Domain: domain, State: "blocked", Evidence: string(evidence)})
-		if len(batch) >= splitReportBatch {
-			break
+
+	r.mu.Lock()
+	gens := make([]uint64, 0, len(r.buckets))
+	for gen, b := range r.buckets {
+		if len(b.domains) > 0 || b.protoDirty {
+			gens = append(gens, gen)
 		}
 	}
-	protocols := r.protocols
-	if !r.protocolsDirty {
-		protocols = nil
+	r.mu.Unlock()
+	if len(gens) == 0 {
+		return nil
+	}
+	sort.Slice(gens, func(i, j int) bool { return gens[i] < gens[j] })
+
+	for _, gen := range gens {
+		if err := r.flushBucket(ctx, gen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *splitReporter) flushBucket(ctx context.Context, gen uint64) error {
+	r.mu.Lock()
+	if !r.canShare() {
+		r.buckets = map[uint64]*queuedReport{}
+		r.mu.Unlock()
+		return nil
+	}
+	b := r.buckets[gen]
+	if b == nil || (len(b.domains) == 0 && !b.protoDirty) {
+		r.mu.Unlock()
+		return nil
+	}
+	network := b.network
+	device := r.device
+	aliases := append([]string(nil), b.aliases...)
+	domains := make([]string, 0, len(b.domains))
+	for domain := range b.domains {
+		domains = append(domains, domain)
+	}
+	sort.Strings(domains)
+	if len(domains) > splitReportBatch {
+		domains = domains[:splitReportBatch]
+	}
+	batch := make([]splitDomainReport, 0, len(domains))
+	for _, domain := range domains {
+		batch = append(batch, splitDomainReport{
+			Domain:   domain,
+			State:    "blocked",
+			Evidence: string(b.domains[domain]),
+		})
+	}
+	var protocols []splitProtocolReport
+	sendProtocols := b.protoDirty
+	if sendProtocols {
+		protocols = append([]splitProtocolReport(nil), b.protocols...)
 	}
 	r.mu.Unlock()
+
+	if !r.canShare() {
+		return nil
+	}
 
 	payload, err := json.Marshal(splitReport{
 		Device:    device,
@@ -325,6 +512,9 @@ func (r *splitReporter) flush(ctx context.Context) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if !r.canShare() {
+		return nil
+	}
 	resp, err := r.client.Do(req)
 	if err != nil {
 		log.Printf("split: report failed, keeping %d queued: %v", len(batch), err)
@@ -337,13 +527,36 @@ func (r *splitReporter) flush(ctx context.Context) error {
 		return errors.New(resp.Status)
 	}
 	r.mu.Lock()
-	for _, d := range batch {
-		delete(r.queue, d.Domain)
+	if cur := r.buckets[gen]; cur != nil {
+		for _, d := range batch {
+			delete(cur.domains, d.Domain)
+		}
+		if sendProtocols {
+			cur.protoDirty = false
+		}
+		if len(cur.domains) == 0 && !cur.protoDirty && gen != r.generation {
+			delete(r.buckets, gen)
+		}
 	}
-	r.protocolsDirty = false
 	r.mu.Unlock()
 	log.Printf("split: reported %d domains for %s", len(batch), network)
 	return nil
+}
+
+func (r *splitReporter) snapshot() feedSnapshot {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return feedSnapshot{
+		gen:     r.generation,
+		network: r.network,
+		aliases: append([]string(nil), r.aliases...),
+	}
+}
+
+func (r *splitReporter) isCurrent(snap feedSnapshot) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return snap.gen == r.generation && snap.network == r.network
 }
 
 func (r *splitReporter) fetchFeed(ctx context.Context) error {
@@ -352,14 +565,11 @@ func (r *splitReporter) fetchFeed(ctx context.Context) error {
 	}
 	r.feedMu.Lock()
 	defer r.feedMu.Unlock()
-	r.mu.Lock()
-	network := r.network
-	aliases := append([]string(nil), r.aliases...)
-	r.mu.Unlock()
+	snap := r.snapshot()
 
-	u := r.seedURL + "?n=" + NetworkID(network)
-	if len(aliases) > 0 {
-		u += "&alias=" + url.QueryEscape(strings.Join(aliases, ","))
+	u := r.seedURL + "?n=" + NetworkID(snap.network)
+	if len(snap.aliases) > 0 {
+		u += "&alias=" + url.QueryEscape(strings.Join(snap.aliases, ","))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -380,25 +590,45 @@ func (r *splitReporter) fetchFeed(ctx context.Context) error {
 		log.Printf("split: feed decode: %v", err)
 		return err
 	}
+	if !r.isCurrent(snap) {
+		log.Printf("split: discarding stale feed for %s", snap.network)
+		return nil
+	}
 	log.Printf("split: feed has %d domains and %d protocol notes", len(feed.Domains), len(feed.Protocols))
-	r.merge(feed.Domains, feed.Protocols)
-	r.mergeExits(feed.Exits)
-	r.mergeAssignments(feed.Assignments)
-	r.mergeServed(feed.Served)
-	r.mergeHubKey(feed.HubRelayKey)
-	r.refreshDue(feed.Refresh)
+	r.mergeFor(snap.gen, feed.Domains, feed.Protocols)
+	r.mergeExitsFor(snap.gen, feed.Exits)
+	r.mergeAssignmentsFor(snap.gen, feed.Assignments)
+	r.mergeServedFor(snap.gen, feed.Served)
+	r.mergeHubKeyFor(snap.gen, feed.HubRelayKey)
+	r.refreshDueFor(snap, feed.Refresh)
 	return nil
 }
 
 // mergeHubKey hands the hub's DERP identity to the controller, which caches it
 // so the fallback still works when the control plane is unreachable.
-func (r *splitReporter) mergeHubKey(key string) {
+func (r *splitReporter) mergeHubKeyFor(gen uint64, key string) {
+	if key == "" {
+		return
+	}
 	r.mu.Lock()
+	if gen != r.generation {
+		r.mu.Unlock()
+		return
+	}
+	cbGen := r.hubKeyGenFunc
 	cb := r.hubKeyFunc
 	r.mu.Unlock()
-	if cb != nil && key != "" {
+	if cbGen != nil {
+		cbGen(gen, key)
+	} else if cb != nil {
 		cb(key)
 	}
+}
+
+func (r *splitReporter) setHubKeyGenFunc(fn func(uint64, string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hubKeyGenFunc = fn
 }
 
 // SetHubKeyFunc receives the hub relay key with the feed.
@@ -408,14 +638,27 @@ func (r *splitReporter) SetHubKeyFunc(fn func(string)) {
 	r.hubKeyFunc = fn
 }
 
-// mergeAssignments hands Charon's prefix-to-exit map to the controller.
-func (r *splitReporter) mergeAssignments(assignments map[string]string) {
+// mergeAssignmentsFor hands Charon's prefix-to-exit map to the controller.
+func (r *splitReporter) mergeAssignmentsFor(gen uint64, assignments map[string]string) {
 	r.mu.Lock()
+	if gen != r.generation {
+		r.mu.Unlock()
+		return
+	}
+	cbGen := r.assignGenFunc
 	cb := r.assignFunc
 	r.mu.Unlock()
-	if cb != nil {
+	if cbGen != nil {
+		cbGen(gen, assignments)
+	} else if cb != nil {
 		cb(assignments)
 	}
+}
+
+func (r *splitReporter) setAssignGenFunc(fn func(uint64, map[string]string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.assignGenFunc = fn
 }
 
 // SetAssignFunc receives Charon's prefix-to-exit assignments with the feed.
@@ -425,14 +668,27 @@ func (r *splitReporter) SetAssignFunc(fn func(map[string]string)) {
 	r.assignFunc = fn
 }
 
-// mergeServed hands Charon's domain-to-exit map to the controller.
-func (r *splitReporter) mergeServed(served map[string]string) {
+// mergeServedFor hands Charon's domain-to-exit map to the controller.
+func (r *splitReporter) mergeServedFor(gen uint64, served map[string]string) {
 	r.mu.Lock()
+	if gen != r.generation {
+		r.mu.Unlock()
+		return
+	}
+	cbGen := r.servedGenFunc
 	cb := r.servedFunc
 	r.mu.Unlock()
-	if cb != nil {
+	if cbGen != nil {
+		cbGen(gen, served)
+	} else if cb != nil {
 		cb(served)
 	}
+}
+
+func (r *splitReporter) setServedGenFunc(fn func(uint64, map[string]string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.servedGenFunc = fn
 }
 
 // SetServedFunc receives Charon's domain-to-exit map with the feed.
@@ -442,35 +698,60 @@ func (r *splitReporter) SetServedFunc(fn func(map[string]string)) {
 	r.servedFunc = fn
 }
 
-// mergeExits hands the direct exit list to the controller. Exits are optional
+// mergeExitsFor hands the direct exit list to the controller. Exits are optional
 // and may be absent on an older server, which simply means none.
-func (r *splitReporter) mergeExits(exits []DirectExit) {
+func (r *splitReporter) mergeExitsFor(gen uint64, exits []DirectExit) {
 	r.mu.Lock()
+	if gen != r.generation {
+		r.mu.Unlock()
+		return
+	}
+	cbGen := r.exitsGenFunc
 	cb := r.exitsFunc
 	r.mu.Unlock()
-	if cb != nil {
+	if cbGen != nil {
+		cbGen(gen, exits)
+	} else if cb != nil {
 		cb(exits)
 	}
 }
 
-// merge writes feed entries into the profile as blocked. It is called from the
-// reporter goroutine, so the caller does it through the controller to keep the
-// profile lock honest.
-func (r *splitReporter) merge(domains []feedDomain, protocols []feedProtocol) {
+// mergeFor writes feed entries into the profile as blocked. It is called from
+// the reporter goroutine, so the caller does it through the controller to keep
+// the profile lock honest.
+func (r *splitReporter) mergeFor(gen uint64, domains []feedDomain, protocols []feedProtocol) {
 	r.mu.Lock()
+	if gen != r.generation {
+		r.mu.Unlock()
+		return
+	}
+	cbGen := r.mergeGenFunc
 	cb := r.mergeFunc
 	r.mu.Unlock()
-	if cb != nil {
+	if cbGen != nil {
+		cbGen(gen, domains, protocols)
+	} else if cb != nil {
 		cb(domains, protocols)
 	}
 }
 
-// mergeFunc is installed by the split controller.
+func (r *splitReporter) setExitsGenFunc(fn func(uint64, []DirectExit)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.exitsGenFunc = fn
+}
+
 // SetExitsFunc receives the direct exits published with the feed.
 func (r *splitReporter) SetExitsFunc(fn func([]DirectExit)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.exitsFunc = fn
+}
+
+func (r *splitReporter) setMergeGenFunc(fn func(uint64, []feedDomain, []feedProtocol)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.mergeGenFunc = fn
 }
 
 func (r *splitReporter) SetMergeFunc(fn func([]feedDomain, []feedProtocol)) {
@@ -482,21 +763,35 @@ func (r *splitReporter) SetMergeFunc(fn func([]feedDomain, []feedProtocol)) {
 // ReportFinal shares the answer to a re-check or verification the server asked
 // for while resolving a conflict. It is sent immediately: the whole point is
 // to settle the domain without waiting for the batch timer.
-// ReportFinal shares the answer to a re-check or verification the server
-// asked for while resolving a conflict.
 func (r *splitReporter) ReportFinal(ctx context.Context, domain, state, evidence string) {
 	r.ReportObservation(ctx, domain, state, evidence, true)
 }
 
-// refreshDue hands leased refresh jobs to the caller. The work itself belongs
+// refreshDueFor hands leased refresh jobs to the caller. The work itself belongs
 // to the controller, which owns probing.
-func (r *splitReporter) refreshDue(due []feedDomain) {
+func (r *splitReporter) refreshDueFor(snap feedSnapshot, due []feedDomain) {
+	if len(due) == 0 {
+		return
+	}
 	r.mu.Lock()
+	if snap.gen != r.generation {
+		r.mu.Unlock()
+		return
+	}
+	cbGen := r.refreshGenFunc
 	cb := r.refreshFunc
 	r.mu.Unlock()
-	if cb != nil && len(due) > 0 {
+	if cbGen != nil {
+		cbGen(snap.gen, snap.network, snap.aliases, due)
+	} else if cb != nil {
 		cb(due)
 	}
+}
+
+func (r *splitReporter) setRefreshGenFunc(fn func(uint64, string, []string, []feedDomain)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refreshGenFunc = fn
 }
 
 func (r *splitReporter) SetRefreshFunc(fn func([]feedDomain)) {
@@ -508,18 +803,28 @@ func (r *splitReporter) SetRefreshFunc(fn func([]feedDomain)) {
 // ReportObservation shares one observation. final marks it as the answer to a
 // conflict re-check rather than a routine verification.
 func (r *splitReporter) ReportObservation(ctx context.Context, domain, state, evidence string, final bool) {
-	if r.disabled {
+	snap := r.snapshot()
+	r.ReportObservationFor(ctx, snap.gen, snap.network, snap.aliases, domain, state, evidence, final)
+}
+
+// ReportObservationFor shares one observation bound to a captured network and
+// generation snapshot, refusing to send if sharing was disabled or the network
+// already switched before dispatch.
+func (r *splitReporter) ReportObservationFor(ctx context.Context, gen uint64, network string, aliases []string, domain, state, evidence string, final bool) {
+	if !r.canShare() {
 		return
 	}
 	r.mu.Lock()
-	network := r.network
+	if !r.canShare() || gen != r.generation {
+		r.mu.Unlock()
+		return
+	}
 	device := r.device
-	aliases := append([]string(nil), r.aliases...)
 	r.mu.Unlock()
 	payload, err := json.Marshal(splitReport{
 		Device:    device,
 		NetworkID: NetworkID(network),
-		Aliases:   aliases,
+		Aliases:   append([]string(nil), aliases...),
 		Domains:   []splitDomainReport{{Domain: domain, State: state, Evidence: evidence, Final: final}},
 	})
 	if err != nil {
@@ -530,6 +835,9 @@ func (r *splitReporter) ReportObservation(ctx context.Context, domain, state, ev
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if !r.canShare() {
+		return
+	}
 	resp, err := r.client.Do(req)
 	if err != nil {
 		log.Printf("split: final observation failed: %v", err)
@@ -542,10 +850,32 @@ func (r *splitReporter) ReportObservation(ctx context.Context, domain, state, ev
 
 // SetProtocols records this device's protocol observations for the next report.
 func (r *splitReporter) SetProtocols(protocols []splitProtocolReport) {
+	if !r.canShare() {
+		return
+	}
 	r.mu.Lock()
-	r.protocols = protocols
-	r.protocolsDirty = true
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	if !r.canShare() {
+		return
+	}
+	b := r.bucketLocked(r.generation, r.network, r.aliases)
+	b.protocols = append([]splitProtocolReport(nil), protocols...)
+	b.protoDirty = true
+}
+
+func (r *splitReporter) SetProtocolsGen(gen uint64, protocols []splitProtocolReport) bool {
+	if !r.canShare() {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.canShare() || gen != r.generation {
+		return false
+	}
+	b := r.bucketLocked(r.generation, r.network, r.aliases)
+	b.protocols = append([]splitProtocolReport(nil), protocols...)
+	b.protoDirty = true
+	return true
 }
 
 // mergeProtocols records the shared protocol picture. Only states this device

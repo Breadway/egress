@@ -31,9 +31,11 @@ const (
 type Controller struct {
 	overrides Overrides
 	mu        sync.Mutex
+	dir       string
 	profile   *Profile
 	path      string
 	network   string
+	aliases   []string
 	iface     string
 	log       *log.Logger
 	routes    *RouteManager
@@ -58,6 +60,11 @@ type Controller struct {
 	// resolve turns a host into the addresses to route. Tests inject it;
 	// production uses the client resolver.
 	resolve func(context.Context, string) ([]net.IP, error)
+	// probeFn runs active probes. Tests inject it; nil uses ProbeConfirmed.
+	probeFn func(context.Context, string, ProbeOptions) ProbeResult
+	// protocolsFn runs outbound protocol probes. Tests inject it; nil uses ProbeProtocols.
+	protocolsFn func(context.Context) []splitProtocolReport
+	probeWG     sync.WaitGroup
 	// shareReports controls outbound learning only. The feed is still read, so
 	// a device that stops sharing keeps receiving the circle's blocks.
 	shareReports atomic.Bool
@@ -72,6 +79,16 @@ type Controller struct {
 	retries atomic.Int64
 }
 
+// SetResolveForTest overrides host resolution in tests.
+func (c *Controller) SetResolveForTest(fn func(context.Context, string) ([]net.IP, error)) {
+	c.mu.Lock()
+	c.resolve = fn
+	c.mu.Unlock()
+}
+
+// WaitProbesForTest waits for background probe goroutines to finish.
+func (c *Controller) WaitProbesForTest() { c.probeWG.Wait() }
+
 // SetGateway records the network's resolver for the sinkhole comparison.
 func (c *Controller) SetGateway(gateway string) { c.gateway = gateway }
 
@@ -79,15 +96,41 @@ func (c *Controller) SetGateway(gateway string) { c.gateway = gateway }
 func (c *Controller) Retries() int64 { return c.retries.Load() }
 
 func NewController(network, iface string, routes *RouteManager, logger *log.Logger) *Controller {
-	c := &Controller{
-		iface:      iface,
-		log:        logger,
-		routes:     routes,
-		probing:    map[string]bool{},
-		sem:        make(chan struct{}, probeParallel),
-		blockedIPs: map[string][]string{},
+	return NewControllerIn(ProfileDir(), network, iface, routes, logger)
+}
+
+// NewControllerIn creates a Controller storing profiles and reporter state in dir.
+func NewControllerIn(dir, network, iface string, routes *RouteManager, logger *log.Logger) *Controller {
+	return newControllerWithHooks(dir, network, iface, routes, logger, nil)
+}
+
+// NewTestController creates a Controller isolated in dir with network probing
+// stubbed out for deterministic tests.
+func NewTestController(dir, network, iface string, routes *RouteManager, logger *log.Logger) *Controller {
+	c := newControllerWithHooks(dir, network, iface, routes, logger, func(context.Context) []splitProtocolReport {
+		return nil
+	})
+	c.probeFn = func(ctx context.Context, domain string, opts ProbeOptions) ProbeResult {
+		return ProbeResult{Domain: domain, State: StateAllowed}
 	}
-	c.overrides = LoadOverrides(ProfileDir())
+	return c
+}
+
+func newControllerWithHooks(dir, network, iface string, routes *RouteManager, logger *log.Logger, protocolsFn func(context.Context) []splitProtocolReport) *Controller {
+	if dir == "" {
+		dir = ProfileDir()
+	}
+	c := &Controller{
+		dir:         dir,
+		iface:       iface,
+		log:         logger,
+		routes:      routes,
+		probing:     map[string]bool{},
+		sem:         make(chan struct{}, probeParallel),
+		blockedIPs:  map[string][]string{},
+		protocolsFn: protocolsFn,
+	}
+	c.overrides = LoadOverrides(dir)
 	c.shareReports.Store(true)
 	c.load(network)
 	// Start from the control plane's last answer so routing survives an
@@ -103,35 +146,54 @@ func NewController(network, iface string, routes *RouteManager, logger *log.Logg
 	// right after this with the same network, which returns early, so startup
 	// is the only chance to remove kernel routes nobody tracks yet.
 	c.routes.Reset()
-	c.reporter = newSplitReporter(network, ProfileDir(), logger)
-	c.reporter.SetMergeFunc(c.mergeFeed)
-	c.reporter.SetRefreshFunc(c.refreshSites)
-	c.reporter.SetAssignFunc(c.SetAssignments)
-	c.reporter.SetServedFunc(c.SetServed)
-	c.reporter.SetHubKeyFunc(c.SetHubRelayKey)
+	c.reporter = newSplitReporter(network, dir, logger)
+	c.reporter.setMergeGenFunc(c.mergeFeedGen)
+	c.reporter.setRefreshGenFunc(c.refreshSitesGen)
+	c.reporter.setAssignGenFunc(c.setAssignmentsGen)
+	c.reporter.setServedGenFunc(c.setServedGen)
+	c.reporter.setHubKeyGenFunc(c.setHubRelayKeyGen)
 	if data, err := os.ReadFile(hubRelayKeyPath()); err == nil {
 		c.hubRelayKey = strings.TrimSpace(string(data))
 	}
-	go c.refreshProtocols()
+	c.probeWG.Add(1)
+	go func(gen uint64) {
+		defer c.probeWG.Done()
+		c.refreshProtocolsGen(gen)
+	}(c.generation.Load())
 	return c
 }
 
 // SetNetworkAliases records old network keys or IDs that should still map to
 // this network's shared feed. The server merges their domains once.
 func (c *Controller) SetNetworkAliases(aliases []string) {
-	c.reporter.SetAliases(aliases)
+	c.mu.Lock()
+	c.aliases = append([]string(nil), aliases...)
+	reporter := c.reporter
+	c.mu.Unlock()
+	if reporter != nil {
+		reporter.SetAliases(aliases)
+	}
 }
 
 // SetShareReports enables or disables outbound learning. Incoming feed data
 // and local probing continue either way.
-func (c *Controller) SetShareReports(on bool) { c.shareReports.Store(on) }
+func (c *Controller) SetShareReports(on bool) {
+	c.shareReports.Store(on)
+	if c.reporter != nil {
+		c.reporter.SetSharing(on)
+	}
+}
 
 // SetExitsHandler receives the direct exits published with the feed, and gets
 // the current list immediately so a handler installed after the first fetch
 // still sees it.
 func (c *Controller) SetExitsHandler(fn func([]DirectExit)) {
-	c.reporter.SetExitsFunc(func(list []DirectExit) {
+	c.reporter.setExitsGenFunc(func(gen uint64, list []DirectExit) {
 		c.mu.Lock()
+		if c.generation.Load() != gen {
+			c.mu.Unlock()
+			return
+		}
 		c.exits = append([]DirectExit(nil), list...)
 		if c.profile != nil && !slices.Equal(c.profile.Exits, list) {
 			c.profile.Exits = append([]DirectExit(nil), list...)
@@ -162,7 +224,11 @@ func (c *Controller) Exits() []DirectExit {
 func (c *Controller) SetTunnelDevice(dev string) { c.tunnelDev = dev }
 
 func (c *Controller) load(network string) {
-	path := ProfilePath(network)
+	dir := c.dir
+	if dir == "" {
+		dir = ProfileDir()
+	}
+	path := ProfilePathIn(dir, network)
 	profile, err := LoadProfile(path, network)
 	if err != nil {
 		c.log.Printf("split: could not read %s (%v); starting empty", path, err)
@@ -173,22 +239,62 @@ func (c *Controller) load(network string) {
 	c.network = network
 }
 
+// Network returns the active network key for this controller.
+func (c *Controller) Network() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.network
+}
+
 // SetNetwork switches to another network's profile and drops the old routes.
 func (c *Controller) SetNetwork(network, iface string) {
+	c.switchNetwork(network, iface, nil, false)
+}
+
+// SwitchNetwork atomically updates the network, interface, and aliases,
+// advancing the generation and fencing stale routes and reports.
+func (c *Controller) SwitchNetwork(network, iface string, aliases []string) {
+	c.switchNetwork(network, iface, aliases, true)
+}
+
+func (c *Controller) switchNetwork(network, iface string, aliases []string, hasAliases bool) {
 	c.mu.Lock()
 	if network == c.network && iface == c.iface {
+		if hasAliases && !slices.Equal(c.aliases, aliases) {
+			c.aliases = append([]string(nil), aliases...)
+			reporter := c.reporter
+			c.mu.Unlock()
+			if reporter != nil {
+				reporter.SetAliases(aliases)
+			}
+			return
+		}
 		c.mu.Unlock()
 		return
 	}
+	if hasAliases {
+		c.aliases = append([]string(nil), aliases...)
+	}
 	c.iface = iface
 	c.load(network)
+	if c.profile != nil {
+		c.assignments = c.profile.Assignments
+		c.served = c.profile.Served
+		c.exits = append([]DirectExit(nil), c.profile.Exits...)
+	}
 	c.probing = map[string]bool{}
 	c.blockedIPs = map[string][]string{}
-	c.generation.Add(1)
-	reporter := c.reporter
+	newGen := c.generation.Add(1)
+	if c.routes != nil {
+		c.routes.Fence(newGen)
+	}
+	if c.reporter != nil {
+		c.reporter.SetNetworkContext(network, c.aliases, newGen)
+	}
 	c.mu.Unlock()
-	reporter.SetNetwork(network)
-	c.routes.Reset()
+	if c.routes != nil {
+		c.routes.ResetFor(newGen)
+	}
 	c.log.Printf("split: profile %s (stale tunnel routes cleared)", network)
 	c.Sweep()
 }
@@ -211,19 +317,21 @@ func (c *Controller) HandleAnswer(domain string, ips []net.IP, ttl time.Duration
 		if state == StateBlocked {
 			now := time.Now()
 			c.mu.Lock()
+			gen := c.generation.Load()
 			c.trackIPsLocked(domain, ips)
 			c.mu.Unlock()
-			c.routes.Add(ips, ttl, now)
+			c.routes.AddGen(gen, ips, ttl, now)
 		}
 		return
 	}
 	now := time.Now()
 	c.mu.Lock()
+	gen := c.generation.Load()
 	state := c.profile.State(domain, now)
 	if state == StateBlocked {
 		c.trackIPsLocked(domain, ips)
 		c.mu.Unlock()
-		c.routes.Add(ips, ttl, now)
+		c.routes.AddGen(gen, ips, ttl, now)
 		return
 	}
 	c.mu.Unlock()
@@ -247,6 +355,20 @@ func (c *Controller) SetAssignments(assignments map[string]string) {
 	c.mu.Unlock()
 }
 
+func (c *Controller) setAssignmentsGen(gen uint64, assignments map[string]string) {
+	c.mu.Lock()
+	if c.generation.Load() != gen {
+		c.mu.Unlock()
+		return
+	}
+	c.assignments = assignments
+	if c.profile != nil {
+		c.profile.Assignments = assignments
+		c.saveLocked()
+	}
+	c.mu.Unlock()
+}
+
 // SetServed records Charon's domain-to-exit map. It is the primary signal
 // because the client resolves its own anycast addresses. It is cached in the
 // profile for the same reason as the assignments.
@@ -258,6 +380,27 @@ func (c *Controller) SetServed(served map[string]string) {
 		c.saveLocked()
 	}
 	c.mu.Unlock()
+}
+
+func (c *Controller) setServedGen(gen uint64, served map[string]string) {
+	c.mu.Lock()
+	if c.generation.Load() != gen {
+		c.mu.Unlock()
+		return
+	}
+	c.served = served
+	if c.profile != nil {
+		c.profile.Served = served
+		c.saveLocked()
+	}
+	c.mu.Unlock()
+}
+
+func (c *Controller) setHubRelayKeyGen(gen uint64, key string) {
+	if c.generation.Load() != gen {
+		return
+	}
+	c.SetHubRelayKey(key)
 }
 
 // hubRelayKeyPath is a variable so tests can point it at a temporary directory.
@@ -398,8 +541,15 @@ func (c *Controller) MarkBlocked(host, evidence string) {
 	c.trackIPsLocked(host, ips)
 	c.mu.Unlock()
 	if c.routes != nil {
-		c.routes.Add(ips, 0, time.Now())
+		c.routes.AddGen(gen, ips, 0, time.Now())
 	}
+}
+
+func (c *Controller) probeConfirmed(ctx context.Context, domain string, opts ProbeOptions) ProbeResult {
+	if c.probeFn != nil {
+		return c.probeFn(ctx, domain, opts)
+	}
+	return ProbeConfirmed(ctx, domain, opts)
 }
 
 // tunnelStatus fetches the same URL over the tunnel interface. Split mode
@@ -432,8 +582,16 @@ func (c *Controller) startProbe(domain string, minAge time.Duration) {
 		return
 	}
 	c.probing[domain] = true
+	gen := c.generation.Load()
+	iface := c.iface
+	tunnelDev := c.tunnelDev
+	gateway := c.gateway
 	c.mu.Unlock()
-	go c.probe(domain)
+	c.probeWG.Add(1)
+	go func() {
+		defer c.probeWG.Done()
+		c.probeGen(domain, gen, iface, tunnelDev, gateway)
+	}()
 }
 
 // Retry queues one verification attempt for a known domain. The GUI's retry
@@ -457,20 +615,22 @@ func (c *Controller) Observe(domain string) {
 	c.startProbe(domain, 0)
 }
 
-func (c *Controller) probe(domain string) {
+func (c *Controller) probeGen(domain string, gen uint64, iface, tunnelDev, gateway string) {
 	// Snapshot the network before the probe starts: a switch during the probe
 	// must discard the answer, and the answer must not be attributed to the
 	// network that replaced it.
-	c.mu.Lock()
-	gen := c.generation.Load()
-	iface := c.iface
-	tunnelDev := c.tunnelDev
-	c.mu.Unlock()
+	if c.generation.Load() != gen {
+		return
+	}
 	c.sem <- struct{}{}
+	resolve := c.resolve
+	if resolve == nil {
+		resolve = core.LookupHost
+	}
 	opts := ProbeOptions{
 		Interface: iface,
 		Timeout:   ProbeTimeout,
-		Resolve:   core.LookupHost,
+		Resolve:   resolve,
 	}
 	if tunnelDev != "" {
 		dev := tunnelDev
@@ -478,7 +638,7 @@ func (c *Controller) probe(domain string) {
 			return tunnelStatus(ctx, domain, dev)
 		}
 	}
-	res := ProbeConfirmed(context.Background(), domain, opts)
+	res := c.probeConfirmed(context.Background(), domain, opts)
 	<-c.sem
 	if c.generation.Load() != gen {
 		// The network changed while the probe ran. Its answer belongs to the
@@ -488,7 +648,7 @@ func (c *Controller) probe(domain string) {
 		return
 	}
 	if res.State == StateBlocked {
-		if reason := c.sinkholeHint(context.Background(), domain, parseProbeIPs(res.IPs)); reason != "" {
+		if reason := sinkholeHintFor(context.Background(), gateway, domain, parseProbeIPs(res.IPs)); reason != "" {
 			// Only an already strong verdict is promoted. A private answer from
 			// the startup gateway is not proof on its own: it can be a captive
 			// portal, a split-horizon resolver, or a stale gateway after a roam.
@@ -544,14 +704,14 @@ func (c *Controller) probe(domain string) {
 	// the tunnel on every device would be worse than learning them locally.
 	if res.State == StateBlocked && before != StateBlocked && reporter != nil &&
 		c.shareReports.Load() && strongBlockEvidence(res.Evidence) {
-		reporter.Report(domain, res.Evidence)
+		reporter.ReportGen(gen, domain, res.Evidence)
 	}
 
 	if res.State == StateBlocked || blockedNow {
-		c.routes.Add(parseProbeIPs(res.IPs), 0, now)
+		c.routes.AddGen(gen, parseProbeIPs(res.IPs), 0, now)
 	}
 	if len(remove) > 0 {
-		c.routes.Remove(remove)
+		c.routes.RemoveGen(gen, remove)
 	}
 	log.Printf("split: probe %s", res.String())
 }
@@ -574,11 +734,15 @@ type sharedBlock struct {
 	evidence Evidence
 }
 
-// shareableBlocks selects the local blocked set worth sharing, deterministically.
-func shareableBlocks(p *Profile, overrides Overrides) []sharedBlock {
+// shareableBlocks selects the effective current local blocked set worth sharing,
+// excluding expired leases and peer/exit hints.
+func shareableBlocks(p *Profile, overrides Overrides, now time.Time) []sharedBlock {
 	out := make([]sharedBlock, 0, len(p.Entries))
 	for domain, entry := range p.Entries {
-		if entry.State != StateBlocked || !strongBlockEvidence(entry.Evidence) {
+		if p.State(domain, now) != StateBlocked || !strongBlockEvidence(entry.Evidence) {
+			continue
+		}
+		if entry.Scope != "" && entry.Scope != ScopeLocal {
 			continue
 		}
 		if overrides.Allowed(domain) {
@@ -590,12 +754,16 @@ func shareableBlocks(p *Profile, overrides Overrides) []sharedBlock {
 	return out
 }
 
+var shareBatchDelay = 300 * time.Millisecond
+
 // shareKnownBlocks sends the blocked set this device already holds, in batches,
 // so the shared table catches up with reality after a failed report or an
 // upgrade that started sharing later.
 func (c *Controller) shareKnownBlocks(ctx context.Context) {
+	now := time.Now()
 	c.mu.Lock()
-	blocks := shareableBlocks(c.profile, c.overrides)
+	gen := c.generation.Load()
+	blocks := shareableBlocks(c.profile, c.overrides, now)
 	network := c.network
 	reporter := c.reporter
 	c.mu.Unlock()
@@ -604,22 +772,33 @@ func (c *Controller) shareKnownBlocks(ctx context.Context) {
 	}
 	shared := 0
 	for start := 0; start < len(blocks); start += splitReportBatch {
+		if !c.shareReports.Load() || c.generation.Load() != gen {
+			return
+		}
 		end := start + splitReportBatch
 		if end > len(blocks) {
 			end = len(blocks)
 		}
 		for _, b := range blocks[start:end] {
-			reporter.Report(b.domain, b.evidence)
+			if !c.shareReports.Load() || !reporter.ReportGen(gen, b.domain, b.evidence) {
+				return
+			}
+		}
+		if !c.shareReports.Load() || c.generation.Load() != gen {
+			return
 		}
 		if err := reporter.flush(ctx); err != nil {
 			c.log.Printf("split: shared %d of %d known blocks, then stopped: %v", shared, len(blocks), err)
 			return
 		}
 		shared += end - start
+		if end >= len(blocks) {
+			break
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(300 * time.Millisecond):
+		case <-time.After(shareBatchDelay):
 		}
 	}
 	c.log.Printf("split: shared %d known blocks for %s", shared, network)
@@ -685,6 +864,7 @@ func (c *Controller) ReconcileRoutes(now time.Time) {
 		c.mu.Unlock()
 		return
 	}
+	gen := c.generation.Load()
 	owners := map[string]int{}
 	for domain, ips := range c.blockedIPs {
 		if !c.ownsRouteLocked(domain, now) {
@@ -696,28 +876,32 @@ func (c *Controller) ReconcileRoutes(now time.Time) {
 		}
 	}
 	c.mu.Unlock()
+	var remove []string
 	for _, ip := range c.routes.Prefixes() {
 		if owners[ip] == 0 {
-			c.routes.Remove([]string{ip})
+			remove = append(remove, ip)
 		}
+	}
+	if len(remove) > 0 {
+		c.routes.RemoveGen(gen, remove)
 	}
 }
 
-// sinkholeHint compares the network's own resolver with the address the
+// sinkholeHintFor compares the network's own resolver with the address the
 // authenticated resolver returned. Only a private or loopback answer is named:
 // a CDN or split-horizon difference is normal.
-func (c *Controller) sinkholeHint(ctx context.Context, domain string, trusted []net.IP) string {
-	if c.gateway == "" || len(trusted) == 0 {
+func sinkholeHintFor(ctx context.Context, gateway, domain string, trusted []net.IP) string {
+	if gateway == "" || len(trusted) == 0 {
 		return ""
 	}
-	gatewayIPs, err := lookupAt(ctx, c.gateway, domain)
+	gatewayIPs, err := lookupAt(ctx, gateway, domain)
 	if err != nil || len(gatewayIPs) == 0 {
 		return ""
 	}
 	if !suspiciousDNSAnswer(gatewayIPs) {
 		return ""
 	}
-	return "gateway " + c.gateway + " answered " + joinIPs(gatewayIPs) + " while egress answered " + joinIPs(trusted)
+	return "gateway " + gateway + " answered " + joinIPs(gatewayIPs) + " while egress answered " + joinIPs(trusted)
 }
 
 // lookupAt asks one specific resolver, so a comparison records which server
@@ -795,15 +979,29 @@ func parseProbeIPs(raw []string) []net.IP {
 }
 
 // mergeFeed installs domains learned by other devices as blocked entries.
-// refreshProtocols probes outbound UDP, TCP, DNS and ICMP once per network so
+// refreshProtocolsGen probes outbound UDP, TCP, DNS and ICMP once per network so
 // the shared table carries a protocol picture too. A joining device then knows
 // to start on the WebSocket path when UDP is blocked.
-func (c *Controller) refreshProtocols() {
+func (c *Controller) refreshProtocolsGen(gen uint64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	reports := ProbeProtocols(ctx)
-	c.reporter.SetProtocols(reports)
+	var reports []splitProtocolReport
+	if c.protocolsFn != nil {
+		reports = c.protocolsFn(ctx)
+	} else {
+		reports = ProbeProtocols(ctx)
+	}
+	if c.generation.Load() != gen {
+		return
+	}
+	if c.reporter != nil && c.shareReports.Load() {
+		c.reporter.SetProtocolsGen(gen, reports)
+	}
 	c.mu.Lock()
+	if c.generation.Load() != gen || c.profile == nil {
+		c.mu.Unlock()
+		return
+	}
 	changed := 0
 	if c.profile.Protocols == nil {
 		c.profile.Protocols = map[string]string{}
@@ -820,16 +1018,17 @@ func (c *Controller) refreshProtocols() {
 	if changed > 0 {
 		c.saveLocked()
 	}
+	snapshot := c.profile.ProtocolStates()
 	c.mu.Unlock()
 	if changed > 0 {
-		c.log.Printf("split: protocol picture %v", c.profile.Protocols)
+		c.log.Printf("split: protocol picture %v", snapshot)
 	}
 }
 
-func (c *Controller) mergeFeed(domains []feedDomain, protocols []feedProtocol) {
+func (c *Controller) mergeFeedGen(gen uint64, domains []feedDomain, protocols []feedProtocol) {
 	now := time.Now()
 	// A domain pinned direct locally is never pulled in by the shared table.
-	filtered := domains[:0]
+	filtered := make([]feedDomain, 0, len(domains))
 	for _, d := range domains {
 		if !c.overrides.Allowed(d.Domain) {
 			filtered = append(filtered, d)
@@ -837,11 +1036,18 @@ func (c *Controller) mergeFeed(domains []feedDomain, protocols []feedProtocol) {
 	}
 	domains = filtered
 	c.mu.Lock()
+	if c.generation.Load() != gen || c.profile == nil {
+		c.mu.Unlock()
+		return
+	}
 	added, updated := mergeFeedDomains(c.profile, domains, now)
 	protos := mergeProtocols(c.profile, protocols)
 	if added > 0 || updated > 0 || protos > 0 {
 		c.saveLocked()
 	}
+	network := c.network
+	aliases := append([]string(nil), c.aliases...)
+	iface := c.iface
 	c.mu.Unlock()
 	if added > 0 {
 		c.log.Printf("split: merged %d domains from the shared feed", added)
@@ -851,7 +1057,7 @@ func (c *Controller) mergeFeed(domains []feedDomain, protocols []feedProtocol) {
 	}
 	// Do not re-check a domain the operator pinned.
 	if len(domains) > 0 {
-		c.resolveConflicts(domains)
+		c.resolveConflictsGen(gen, network, aliases, iface, domains)
 	}
 }
 
@@ -895,26 +1101,39 @@ func (c *Controller) StatusSnapshot() (network string, domains []DomainStatus) {
 	return network, domains
 }
 
-// resolveConflicts answers the server's re-check or verification request for
+// resolveConflictsGen answers the server's re-check or verification request for
 // a contested domain and shares the answer. The blocked side verifies, the
 // allowing side re-checks; either way the answer is a final observation.
-func (c *Controller) resolveConflicts(domains []feedDomain) {
+func (c *Controller) resolveConflictsGen(gen uint64, network string, aliases []string, iface string, domains []feedDomain) {
 	for _, d := range domains {
+		if c.generation.Load() != gen {
+			return
+		}
 		if !d.Recheck && !d.Verify {
 			continue
 		}
-		state := c.localState(d.Domain)
+		c.mu.Lock()
+		if c.generation.Load() != gen {
+			c.mu.Unlock()
+			return
+		}
+		state := c.profile.State(d.Domain, time.Now())
+		c.mu.Unlock()
 		if d.Recheck && state == StateBlocked {
 			continue
 		}
 		if d.Verify && state != StateBlocked {
 			continue
 		}
+		c.probeWG.Add(1)
 		go func(domain string) {
+			defer c.probeWG.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			gen := c.generation.Load()
-			res := ProbeConfirmed(ctx, domain, ProbeOptions{Interface: c.iface, Timeout: ProbeTimeout})
+			if c.generation.Load() != gen {
+				return
+			}
+			res := c.probeConfirmed(ctx, domain, ProbeOptions{Interface: iface, Timeout: ProbeTimeout})
 			if c.generation.Load() != gen {
 				return
 			}
@@ -934,26 +1153,40 @@ func (c *Controller) resolveConflicts(domains []feedDomain) {
 			if evidence == "" {
 				evidence = string(EvidenceFeed)
 			}
-			if c.shareReports.Load() {
-				c.reporter.ReportFinal(ctx, domain, answer, evidence)
+			if c.shareReports.Load() && c.reporter != nil {
+				c.reporter.ReportObservationFor(ctx, gen, network, aliases, domain, answer, evidence, true)
 			}
 		}(d.Domain)
 	}
 }
 
-// refreshSites re-verifies blocked sites the server has leased to this device.
+// refreshSitesGen re-verifies blocked sites the server has leased to this device.
 // Any observation resets the weekly timer, so the work is a plain probe plus a
 // report; it does not need to be the same client that added the entry.
-func (c *Controller) refreshSites(due []feedDomain) {
+func (c *Controller) refreshSitesGen(gen uint64, network string, aliases []string, due []feedDomain) {
+	c.mu.Lock()
+	if c.generation.Load() != gen {
+		c.mu.Unlock()
+		return
+	}
+	iface := c.iface
+	c.mu.Unlock()
 	for _, d := range due {
+		if c.generation.Load() != gen {
+			return
+		}
 		if c.overrides.Allowed(d.Domain) {
 			continue
 		}
+		c.probeWG.Add(1)
 		go func(domain string) {
+			defer c.probeWG.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			gen := c.generation.Load()
-			res := ProbeConfirmed(ctx, domain, ProbeOptions{Interface: c.iface, Timeout: ProbeTimeout})
+			if c.generation.Load() != gen {
+				return
+			}
+			res := c.probeConfirmed(ctx, domain, ProbeOptions{Interface: iface, Timeout: ProbeTimeout})
 			if c.generation.Load() != gen {
 				return
 			}
@@ -972,13 +1205,18 @@ func (c *Controller) refreshSites(due []feedDomain) {
 			if evidence == "" {
 				evidence = string(EvidenceFeed)
 			}
-			if c.shareReports.Load() {
-				c.reporter.ReportObservation(ctx, domain, state, evidence, false)
+			if c.shareReports.Load() && c.reporter != nil {
+				c.reporter.ReportObservationFor(ctx, gen, network, aliases, domain, state, evidence, false)
 			}
 			// A definitive refresh is real evidence: record it locally so this
-			// device stops routing an allowed domain, or blocks a refused one.
+			// device stops routing an allowed domain, or blocks a refused one,
+			// only if the generation is still the one that requested the check.
 			now := time.Now()
 			c.mu.Lock()
+			if c.generation.Load() != gen {
+				c.mu.Unlock()
+				return
+			}
 			if recordProbeOutcome(c.profile, domain, res, now) {
 				c.saveLocked()
 			}
@@ -1030,6 +1268,7 @@ type routeRunner func(args ...string) error
 // between network changes.
 type RouteManager struct {
 	mu  sync.Mutex
+	gen uint64
 	dev string
 	log *log.Logger
 	run routeRunner
@@ -1054,13 +1293,45 @@ func NewRouteManager(dev string, logger *log.Logger) *RouteManager {
 	}
 }
 
+// Fence advances the generation guard so older route mutations become no-ops.
+func (m *RouteManager) Fence(gen uint64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if gen > m.gen {
+		m.gen = gen
+	}
+	m.mu.Unlock()
+}
+
 // Reset removes every route on the tunnel device that this process did not
 // add. After a restart or a network change the kernel still holds the previous
 // network's routes, and the in-memory map cannot see them; without this they
 // accumulate and keep sending traffic through the tunnel.
 func (m *RouteManager) Reset() {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.resetLocked()
+}
+
+// ResetFor resets routes only if the route manager is still on gen.
+func (m *RouteManager) ResetFor(gen uint64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gen != gen {
+		return
+	}
+	m.resetLocked()
+}
+
+func (m *RouteManager) resetLocked() {
 	removed := 0
 	if m.list != nil {
 		for _, prefix := range m.list(m.dev) {
@@ -1214,6 +1485,25 @@ func (m *RouteManager) Add(ips []net.IP, ttl time.Duration, now time.Time) {
 	if m == nil || m.dev == "" {
 		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addLocked(ips, ttl, now)
+}
+
+// AddGen installs host routes only if the route manager is still on gen.
+func (m *RouteManager) AddGen(gen uint64, ips []net.IP, ttl time.Duration, now time.Time) {
+	if m == nil || m.dev == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gen != gen {
+		return
+	}
+	m.addLocked(ips, ttl, now)
+}
+
+func (m *RouteManager) addLocked(ips []net.IP, ttl time.Duration, now time.Time) {
 	if ttl < routeMinTTL {
 		ttl = routeMinTTL
 	}
@@ -1222,8 +1512,6 @@ func (m *RouteManager) Add(ips []net.IP, ttl time.Duration, now time.Time) {
 	}
 	expiry := now.Add(ttl)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	for _, ip := range ips {
 		v4 := ip.To4()
 		if v4 == nil {
@@ -1286,6 +1574,23 @@ func (m *RouteManager) Remove(keys []string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.removeLocked(keys)
+}
+
+// RemoveGen deletes host routes only if the route manager is still on gen.
+func (m *RouteManager) RemoveGen(gen uint64, keys []string) {
+	if m == nil || len(keys) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gen != gen {
+		return
+	}
+	m.removeLocked(keys)
+}
+
+func (m *RouteManager) removeLocked(keys []string) {
 	for _, key := range keys {
 		if _, ok := m.routes[key]; !ok {
 			continue

@@ -56,12 +56,13 @@ func cmdUpdateApply(args []string) error {
 		time.Sleep(*delay)
 	}
 
+	plat := newPlatform()
 	// Whichever path this returns on, never leave the service stopped: the
 	// install below stops it, and a crash or a refused swap used to leave the
 	// machine with no resolver until someone noticed.
 	defer func() {
-		if !newPlatform().ServiceActive() {
-			if err := newPlatform().StartService(); err != nil {
+		if !plat.ServiceActive() {
+			if err := plat.StartService(); err != nil {
 				winlog.Notify("error", "update left the service stopped: "+err.Error())
 			}
 		}
@@ -71,6 +72,34 @@ func cmdUpdateApply(args []string) error {
 	if err != nil {
 		return err
 	}
+	return applyWindowsUpdate(*staged, installed, *task, *sha, *split, plat,
+		runInstallCommand,
+		func(backup, dst string) error {
+			if err := platformpkg.ReplaceFile(backup, dst); err != nil {
+				return forceRestoreFile(backup, dst)
+			}
+			return nil
+		},
+		forceRestoreFile,
+		runInstalled,
+		winlog.Notify,
+		func(name string) {
+			_ = exec.Command("schtasks", "/delete", "/tn", name, "/f").Run()
+		},
+	)
+}
+
+func applyWindowsUpdate(
+	staged, installed, task, sha string,
+	splitMode bool,
+	plat platform,
+	installFn func(string, []string) error,
+	restoreOnInstallErr func(backup, dst string) error,
+	restoreOnVerifyErr func(backup, dst string) error,
+	verifyFn func(string) error,
+	notifyFn func(level, msg string),
+	deleteTaskFn func(string),
+) error {
 	backup := installed + ".prev"
 	if err := copyExecutable(installed, backup); err != nil {
 		// A blocked or unreadable installed binary must not wedge updates:
@@ -80,66 +109,71 @@ func cmdUpdateApply(args []string) error {
 	}
 
 	installArgs := []string{"install", "--keep-config"}
-	if *split {
+	if splitMode {
 		// Split mode on Windows is the proxy/PAC path and has no wg0.conf to
 		// reuse.
 		installArgs = []string{"install", "--split"}
 	}
-	cmd := exec.Command(*staged, installArgs...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	if err := installFn(staged, installArgs); err != nil {
 		// The failed install may have left the new service running from the
 		// new image. Stop it before putting the old one back: a running image
 		// cannot be replaced.
-		_ = newPlatform().StopService()
-		if rerr := platformpkg.ReplaceFile(backup, installed); rerr != nil {
-			fmt.Fprintf(os.Stderr, "could not restore the previous binary: %v\n", rerr)
+		out := performRollback(rollbackOps{
+			stopBeforeRestore: true,
+			stopService:       plat.StopService,
+			restore:           func() error { return restoreOnInstallErr(backup, installed) },
+			verify:            func() error { return verifyFn(installed) },
+			startService:      plat.StartService,
+			serviceActive:     plat.ServiceActive,
+		})
+		rerr := formatRollbackError("install failed", err, out)
+		if notifyFn != nil {
+			notifyFn("error", rerr.Error())
 		}
-		_ = newPlatform().StartService()
-		winlog.Notify("error", "update apply failed, previous binary restored: "+err.Error())
-		if *sha != "" {
-			if rerr := recordFailedRelease(*sha); rerr != nil {
-				debugf("could not record the failed release: %v", rerr)
+		if sha != "" {
+			if ferr := recordFailedRelease(sha); ferr != nil {
+				debugf("could not record the failed release: %v", ferr)
 			}
 		}
-		if *task != "" {
-			_ = exec.Command("schtasks", "/delete", "/tn", *task, "/f").Run()
+		if task != "" && deleteTaskFn != nil {
+			deleteTaskFn(task)
 		}
-		return fmt.Errorf("install failed, previous binary restored: %w", err)
+		return rerr
 	}
 	// Fail open: a swap that leaves an image Windows refuses to load is worse
 	// than a failed update. Prove the new binary runs before recording success
 	// and before the previous one stops being the way back.
-	if verr := runInstalled(installed); verr != nil {
-		winlog.Notify("error", "updated binary does not run, restoring the previous build: "+verr.Error())
-		_ = newPlatform().StopService()
-		if rerr := forceRestore(backup, installed); rerr != nil {
-			winlog.Notify("error", "previous binary could not be restored: "+rerr.Error())
-			if *sha != "" {
-				_ = recordFailedRelease(*sha)
-			}
-			if *task != "" {
-				_ = exec.Command("schtasks", "/delete", "/tn", *task, "/f").Run()
-			}
-			return fmt.Errorf("updated binary does not run (%v) and the previous one could not be restored: %w", verr, rerr)
+	if verr := verifyFn(installed); verr != nil {
+		if notifyFn != nil {
+			notifyFn("error", "updated binary does not run, attempting rollback: "+verr.Error())
 		}
-		_ = newPlatform().StartService()
-		if *sha != "" {
-			_ = recordFailedRelease(*sha)
+		out := performRollback(rollbackOps{
+			stopBeforeRestore: true,
+			stopService:       plat.StopService,
+			restore:           func() error { return restoreOnVerifyErr(backup, installed) },
+			verify:            func() error { return verifyFn(installed) },
+			startService:      plat.StartService,
+			serviceActive:     plat.ServiceActive,
+		})
+		rerr := formatRollbackError("updated binary does not run", verr, out)
+		if notifyFn != nil {
+			notifyFn("error", rerr.Error())
 		}
-		if *task != "" {
-			_ = exec.Command("schtasks", "/delete", "/tn", *task, "/f").Run()
+		if sha != "" {
+			_ = recordFailedRelease(sha)
 		}
-		return fmt.Errorf("updated binary did not run, previous build restored: %w", verr)
+		if task != "" && deleteTaskFn != nil {
+			deleteTaskFn(task)
+		}
+		return rerr
 	}
-	if *sha != "" {
-		if err := recordAppliedRelease(*sha); err != nil {
+	if sha != "" {
+		if err := recordAppliedRelease(sha); err != nil {
 			debugf("could not record the applied release: %v", err)
 		}
 	}
-	if *task != "" {
-		_ = exec.Command("schtasks", "/delete", "/tn", *task, "/f").Run()
+	if task != "" && deleteTaskFn != nil {
+		deleteTaskFn(task)
 	}
 	fmt.Printf("update applied to %s\n", installed)
 	return nil
@@ -162,17 +196,14 @@ func runInstalled(path string) error {
 	return nil
 }
 
-// forceRestore puts the backup back even when the file it replaces has been
+// forceRestoreFile puts the backup back even when the file it replaces has been
 // locked down to the point that a plain rename fails. It clears the ACL first,
 // which is the state Defender leaves a quarantined file in.
-func forceRestore(backup, installed string) error {
+func forceRestoreFile(backup, installed string) error {
 	if _, err := os.Stat(backup); err != nil {
 		return fmt.Errorf("no backup to restore from: %w", err)
 	}
 	_ = exec.Command("takeown", "/f", installed).Run()
 	_ = exec.Command("icacls", installed, "/reset").Run()
-	if err := platformpkg.ReplaceFile(backup, installed); err != nil {
-		return err
-	}
-	return runInstalled(installed)
+	return platformpkg.ReplaceFile(backup, installed)
 }
