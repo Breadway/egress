@@ -921,7 +921,7 @@ func cmdSupervise(args []string) error {
 				for _, d := range domains {
 					out.Domains = append(out.Domains, portal.Domain{
 						Name: d.Name, Evidence: string(d.Evidence), ServedBy: d.ServedBy,
-						Unserved: d.Unserved, LastProbe: d.LastProbe,
+						Unserved: d.Unserved, LastProbe: d.LastProbe, Scope: d.Scope, Expires: d.Expires,
 					})
 				}
 			}

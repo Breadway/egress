@@ -55,6 +55,8 @@ export interface Site {
   label: string;
   at: string;
   retry: boolean;
+  scope?: string;
+  evidence?: string;
 }
 
 export interface Protection {

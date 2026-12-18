@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"egress/internal/core"
 )
@@ -118,18 +119,38 @@ func ProfileSummary(dir string) []string {
 	}
 	sort.Strings(protos)
 	blocked, contested := 0, 0
-	for _, entry := range profile.Entries {
-		if entry.State == StateBlocked {
-			blocked++
-			if entry.Contested {
-				contested++
-			}
+	scopes := map[string]int{}
+	now := time.Now()
+	for name, entry := range profile.Entries {
+		// Count effective verdicts: an expired block lease is not a block,
+		// whatever the stored row still says.
+		if profile.State(name, now) != StateBlocked {
+			continue
 		}
+		blocked++
+		if entry.Contested {
+			contested++
+		}
+		scope := entry.Scope
+		if scope == "" {
+			scope = "legacy"
+		}
+		scopes[scope]++
+	}
+	scopeParts := make([]string, 0, len(scopes))
+	for _, scope := range []string{ScopeLocal, ScopePeer, ScopeExit, "legacy"} {
+		if scopes[scope] > 0 {
+			scopeParts = append(scopeParts, scope+"="+strconv.Itoa(scopes[scope]))
+		}
+	}
+	if len(scopeParts) == 0 {
+		scopeParts = []string{"none"}
 	}
 	return []string{
 		"profile: " + filepath.Base(newest),
 		"protocols: " + strings.Join(protos, " "),
 		"blocked domains: " + strconv.Itoa(blocked) + ", contested: " + strconv.Itoa(contested),
+		"blocked by scope: " + strings.Join(scopeParts, " "),
 	}
 }
 

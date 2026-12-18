@@ -41,9 +41,11 @@ func newGUISources(
 		stats := guiapi.ProtectionStats{Unblocked: len(domains)}
 		for _, d := range domains {
 			site := guiapi.Site{
-				Domain: d.Name,
-				At:     d.LastProbe.UTC().Format(time.RFC3339),
-				Retry:  d.Unserved,
+				Domain:   d.Name,
+				At:       d.LastProbe.UTC().Format(time.RFC3339),
+				Retry:    d.Unserved,
+				Scope:    d.Scope,
+				Evidence: string(d.Evidence),
 			}
 			if d.Unserved {
 				// The router released the prefixes, so this traffic already
