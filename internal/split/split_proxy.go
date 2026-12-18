@@ -789,7 +789,8 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	mode := p.decide(ctx, host)
 	// A host that is already known-blocked goes straight to the exit. An
 	// allowed or unknown host is intercepted so a path or category block on
-	// the actual URL can be seen.
+	// the actual URL can be seen. An explicit allow override is never
+	// intercepted: the user asked for that host to go direct.
 	if port == "443" && mode != StateBlocked && p.interceptorFor() != nil && !p.overrides.Allowed(host) {
 		p.serveMITM(w, r, host, r.Host)
 		return
