@@ -27,7 +27,14 @@ type Domain struct {
 	ServedBy  string
 	Unserved  bool
 	LastProbe time.Time
-	Checked   string // rendered form of LastProbe
+	// Scope says where the verdict came from: local, peer or exit. Expires
+	// bounds it, so a wrong block reads as a lease with an end, not a
+	// permanent label for the site.
+	Scope        string
+	Expires      time.Time
+	Checked      string // rendered form of LastProbe
+	ScopeLabel   string // rendered form of Scope
+	ExpiresLabel string // rendered form of Expires
 }
 
 // Snapshot is what the page renders.
@@ -137,7 +144,7 @@ footer { margin-top: 2rem; color: #888; font-size: .85rem; }
 <tr>
 <td class="name">{{.Name}}</td>
 <td>{{if .Unserved}}<span class="pill direct">direct</span>{{else if .ServedBy}}<span class="pill exit">via {{.ServedBy}}</span>{{else}}<span class="pill direct">cloud exit</span>{{end}}</td>
-<td>{{.Evidence}}{{if .Unserved}} · every exit refused it; traffic uses your normal connection{{else if .ServedBy}} · the cloud exit was refused, {{.ServedBy}} serves it{{end}}</td>
+<td>{{.Evidence}}{{if .ScopeLabel}} · {{.ScopeLabel}}{{end}}{{if .ExpiresLabel}} · {{.ExpiresLabel}}{{end}}{{if .Unserved}} · every exit refused it; traffic uses your normal connection{{else if .ServedBy}} · the cloud exit was refused, {{.ServedBy}} serves it{{end}}</td>
 <td>{{.Checked}}</td>
 </tr>
 {{else}}
@@ -187,13 +194,33 @@ func render(w http.ResponseWriter, snap Snapshot) {
 		data.Network = "network unknown"
 	}
 	for i := range data.Domains {
-		if data.Domains[i].LastProbe.IsZero() {
-			data.Domains[i].Checked = "never"
+		d := &data.Domains[i]
+		if d.LastProbe.IsZero() {
+			d.Checked = "never"
 		} else {
-			data.Domains[i].Checked = data.Domains[i].LastProbe.UTC().Format("15:04:05 MST")
+			d.Checked = d.LastProbe.UTC().Format("15:04:05 MST")
+		}
+		d.ScopeLabel = scopeLabel(d.Scope)
+		if !d.Expires.IsZero() {
+			d.ExpiresLabel = "expires " + d.Expires.UTC().Format("2006-01-02 15:04 MST")
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = page.Execute(w, data)
+}
+
+// scopeLabel renders where a verdict came from. An empty scope is a legacy
+// entry recorded before scopes existed, so it gets no phrase rather than a
+// guessed one.
+func scopeLabel(scope string) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "local":
+		return "seen on this network"
+	case "peer":
+		return "reported by peers, not verified on this network"
+	case "exit":
+		return "confirmed through an exit"
+	}
+	return ""
 }

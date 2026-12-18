@@ -578,8 +578,11 @@ func (p *Proxy) ListenAddr() string { return p.listenAddr }
 func (p *Proxy) Stats() (blocked, contested, allowed int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, entry := range p.profile.Entries {
-		switch entry.State {
+	now := time.Now()
+	for name, entry := range p.profile.Entries {
+		// Count the effective verdict: an expired block lease is no longer
+		// a block, so the tray must not keep reporting it as one.
+		switch p.profile.State(name, now) {
 		case StateBlocked:
 			blocked++
 			if entry.Contested {
@@ -621,8 +624,9 @@ func (p *Proxy) TopDomains(limit int) []string {
 		contested bool
 	}
 	var items []item
+	now := time.Now()
 	for name, entry := range p.profile.Entries {
-		if entry.State == StateBlocked {
+		if p.profile.State(name, now) == StateBlocked {
 			items = append(items, item{name, entry.Contested})
 		}
 	}

@@ -90,13 +90,17 @@ type ProtectionStats struct {
 }
 
 // Site is one blocked site as the user sees it. Label is the human name of
-// the exit ("Hestia", "cloud relay") while Via is the coarse kind.
+// the exit ("Hestia", "cloud relay") while Via is the coarse kind. Scope and
+// Evidence say where the verdict came from and why, so a locally seen block
+// does not read the same as a peer report.
 type Site struct {
-	Domain string `json:"domain"`
-	Via    string `json:"via"` // friend, cloud, direct, none
-	Label  string `json:"label"`
-	At     string `json:"at"`
-	Retry  bool   `json:"retry"`
+	Domain   string `json:"domain"`
+	Via      string `json:"via"` // friend, cloud, direct, none
+	Label    string `json:"label"`
+	At       string `json:"at"`
+	Retry    bool   `json:"retry"`
+	Scope    string `json:"scope,omitempty"`    // local, peer, exit, or empty for a legacy entry
+	Evidence string `json:"evidence,omitempty"` // why it was classified, for example tls-stall
 }
 
 // Protection is the Protection screen's model.

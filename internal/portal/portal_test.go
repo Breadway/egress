@@ -45,6 +45,28 @@ func TestPortalShowsHowEachSiteIsReached(t *testing.T) {
 	}
 }
 
+func TestPortalShowsVerdictScopeAndExpiry(t *testing.T) {
+	now := time.Now()
+	body := renderBody(t, Snapshot{
+		Online:    true,
+		Generated: now,
+		Domains: []Domain{
+			{Name: "local.example", Evidence: "intercept-page:fortigate", Scope: "local", Expires: now.Add(time.Hour), LastProbe: now},
+			{Name: "peer.example", Evidence: "feed", Scope: "peer", Expires: now.Add(2 * time.Hour), LastProbe: now},
+			{Name: "legacy.example", Evidence: "tls-stall", LastProbe: now},
+		},
+	})
+	for _, want := range []string{
+		"seen on this network",
+		"reported by peers, not verified on this network",
+		"expires ",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page is missing %q", want)
+		}
+	}
+}
+
 func TestPortalOfflineBanner(t *testing.T) {
 	body := renderBody(t, Snapshot{Online: false, Domains: []Domain{
 		{Name: "other.example", Unserved: true, Evidence: "tls-stall"},

@@ -26,6 +26,13 @@
     return via === "friend" ? "share" : via === "cloud" ? "cloud" : via === "direct" ? "direct" : "warn";
   }
 
+  function scopeText(site: Site): string {
+    if (site.scope === "local") return "seen on this network";
+    if (site.scope === "peer") return "reported by peers";
+    if (site.scope === "exit") return "confirmed through an exit";
+    return "";
+  }
+
   async function retry(site: Site) {
     try {
       await app.retry(site.domain);
@@ -102,7 +109,7 @@
         {:else}
           <span class="pill {tone(site.via)}">{site.label}</span>
         {/if}
-        <span class="when">{site.retry ? "retrying" : "recently"}</span>
+        <span class="when">{scopeText(site) || (site.retry ? "retrying" : "recently")}</span>
       </div>
     {:else}
       <p class="empty">No sites match that filter.</p>
