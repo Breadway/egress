@@ -74,6 +74,7 @@ func (f *installFake) InstallWstunnel() (string, error) { return "", nil }
 // the running supervisor is touched: with DNS pointed at the listener,
 // stopping first would kill all name resolution for a typo.
 func TestInstallRefusesBeforeStopping(t *testing.T) {
+	t.Setenv("EGRESS_SPOOL_DIR", t.TempDir())
 	cases := []struct {
 		name string
 		args []string
@@ -100,6 +101,7 @@ func TestInstallRefusesBeforeStopping(t *testing.T) {
 // (Which exact step fails depends on the environment; what matters is the
 // stop-once/restart-once pairing on any pre-service error.)
 func TestInstallRestartsPreviousService(t *testing.T) {
+	t.Setenv("EGRESS_SPOOL_DIR", t.TempDir())
 	fake := &installFake{secureErr: errors.New("acl failed")}
 	err := runInstall(fake, []string{"--key", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "--no-tunnel"})
 	if err == nil {

@@ -91,6 +91,9 @@ func (f *repinFake) InstallWstunnel() (string, error)      { return "", nil }
 // remaining gap is recorded on the issue: an actual suspend/resume cycle and a
 // real link drop still need a machine to verify.
 func TestInterfaceChangeRepinsEndpoint(t *testing.T) {
+	// Isolate the shared report spool so a concurrent internal/egress test
+	// cannot drop a pending report into this test's temp directory.
+	t.Setenv("EGRESS_SPOOL_DIR", t.TempDir())
 	fake := &repinFake{routes: []platform.Route{{Iface: "wlan0", Gateway: "192.168.1.1"}}}
 	resolver := doh.New("", log.New(os.Stderr, "test: ", 0))
 	wst := wstunnel.NewProc("", log.New(os.Stderr, "test: ", 0))
@@ -107,10 +110,27 @@ func TestInterfaceChangeRepinsEndpoint(t *testing.T) {
 	defer cancel()
 	done := make(chan struct{})
 	go func() { s.loop(ctx); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(core.ProbeInterval + time.Second):
-		t.Fatal("loop did not stop after the context expired")
+	<-ctx.Done()
+
+	// The loop notices cancellation at the top of its select, so it can still
+	// be inside a tick when the context expires. The spool is isolated and
+	// FlushPendingReport is non-blocking, so the synchronous tick work here is
+	// only the fake platform calls and one stat. Poll for exit with a monotonic
+	// deadline scaled to that work rather than a fixed 500ms grace or a network
+	// timeout bound, while still failing if the loop ignores cancellation.
+	deadline := time.Now().Add(5 * time.Second)
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+wait:
+	for {
+		select {
+		case <-done:
+			break wait
+		case <-poll.C:
+			if time.Now().After(deadline) {
+				t.Fatal("loop did not stop within 5s after the context expired")
+			}
+		}
 	}
 
 	fake.mu.Lock()
