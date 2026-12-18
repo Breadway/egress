@@ -1,10 +1,34 @@
 package egress
 
 import (
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestExitSlotRegionMoveClosesSlots(t *testing.T) {
+	closed := 0
+	m := &exitSlotManager{
+		log: log.New(io.Discard, "", 0), region: "syd",
+		slots: map[string]*exitClientSlot{"d-1": {client: "d-1", cancel: func() { closed++ }}},
+	}
+	m.updateRegion("sin")
+	if m.region != "sin" || closed != 1 || len(m.slots) != 0 {
+		t.Fatalf("after move: region=%q closed=%d slots=%d", m.region, closed, len(m.slots))
+	}
+	// Repeating the same region must not close anything again.
+	m.updateRegion("sin")
+	if closed != 1 {
+		t.Fatalf("same-region update closed %d slots, want 1", closed)
+	}
+	// An empty region (plan not loaded yet) is ignored.
+	m.updateRegion("")
+	if m.region != "sin" {
+		t.Fatalf("empty region changed it to %q", m.region)
+	}
+}
 
 func TestExitSlotKeyPersists(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "exit-clients", "d-test.key")

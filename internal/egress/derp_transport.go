@@ -27,6 +27,19 @@ const (
 	// pair must be in the same DERP region; the region mesh forwards between
 	// nodes in a region but not between regions.
 	derpDefaultRegion = "syd"
+
+	// derpRegionRefresh is how often an endpoint re-reads the control plane's
+	// relay plan. A move is published once and every end adopts it on the next
+	// refresh, so the pairing converges instead of one side moving alone.
+	derpRegionRefresh = 30 * time.Second
+	// derpFailureThreshold is the sustained-failure bar: this many failed
+	// connections inside derpFailureWindow before one report is sent.
+	derpFailureThreshold = 3
+	derpFailureWindow    = 5 * time.Minute
+	// Probe backoff before returning to the preferred region. The control
+	// plane also enforces its own minimum, so a client cannot rush the move.
+	derpProbeBackoffMin = 30 * time.Second
+	derpProbeBackoffMax = 10 * time.Minute
 )
 
 // derpTransport is one DERP connection per device, shared by everything that
@@ -40,6 +53,19 @@ type derpTransport struct {
 	public    string
 	region    string
 	preferred string
+	// desired is the region the control plane currently publishes. preferred
+	// (an explicit flag or setting) still wins for a manual override.
+	desired     string
+	plan        derpRegionPlan
+	planLoaded  bool
+	planErr     string
+	relaysFor   string
+	failures    int
+	lastFailure time.Time
+	reported    int
+	probeAt     time.Time
+	probeDelay  time.Duration
+	connectedAt time.Time
 	// announceKey publishes this identity through /api/derp-key. Slot
 	// identities are published through /api/exit/slot instead, so they must
 	// not overwrite the device's own relay key.
@@ -146,7 +172,13 @@ func (t *derpTransport) Region() string {
 	if t.preferred != "" {
 		return t.preferred
 	}
-	return t.region
+	if t.desired != "" {
+		return t.desired
+	}
+	if t.region != "" {
+		return t.region
+	}
+	return t.plan.Current
 }
 
 // Attach returns a loopback socket that WireGuard should use as a peer
@@ -271,11 +303,16 @@ func (t *derpTransport) Run(ctx context.Context) {
 		t.log.Printf("derp: disabled by EGRESS_DERP=off")
 		return
 	}
+	t.refreshRegionPlan(ctx)
 	t.loadRelays(ctx)
 	announce := time.NewTicker(5 * time.Minute)
 	defer announce.Stop()
 	status := time.NewTicker(time.Minute)
 	defer status.Stop()
+	regions := time.NewTicker(derpRegionRefresh)
+	defer regions.Stop()
+	probe := time.NewTicker(30 * time.Second)
+	defer probe.Stop()
 	report := func() { t.reportStatus(ctx) }
 	if t.reportHealth {
 		report()
@@ -313,6 +350,10 @@ func (t *derpTransport) Run(ctx context.Context) {
 			if t.reportHealth {
 				report()
 			}
+		case <-regions.C:
+			t.refreshRegionPlan(ctx)
+		case <-probe.C:
+			go t.probePreferredRegion(ctx)
 		default:
 		}
 		t.mu.Lock()
@@ -335,6 +376,9 @@ func (t *derpTransport) Run(ctx context.Context) {
 				t.lastErr = err.Error()
 				t.mu.Unlock()
 				t.log.Printf("derp: %v", err)
+				if region, epoch, ok := t.noteFailure(); ok {
+					go t.reportRegionFailure(region, epoch)
+				}
 				select {
 				case <-ctx.Done():
 				case <-time.After(backoff):
@@ -353,6 +397,11 @@ func (t *derpTransport) Run(ctx context.Context) {
 			return
 		case <-client.Done():
 			t.log.Printf("derp: connection ended: %v", client.Err())
+			if t.connectionWasBrief() {
+				if region, epoch, ok := t.noteFailure(); ok {
+					go t.reportRegionFailure(region, epoch)
+				}
+			}
 			t.closeClient()
 		case <-announce.C:
 			if t.announceKey {
@@ -362,6 +411,10 @@ func (t *derpTransport) Run(ctx context.Context) {
 			if t.reportHealth {
 				report()
 			}
+		case <-regions.C:
+			t.refreshRegionPlan(ctx)
+		case <-probe.C:
+			go t.probePreferredRegion(ctx)
 		}
 	}
 }
@@ -410,6 +463,9 @@ func (t *derpTransport) connect(ctx context.Context) error {
 		t.region = relay.Region
 		t.next = (idx + i + 1) % len(relays)
 		t.lastErr = ""
+		t.failures = 0
+		t.lastFailure = time.Time{}
+		t.connectedAt = time.Now()
 		t.mu.Unlock()
 		pub := client.PublicKey()
 		t.log.Printf("derp: connected to %s (%s), relay key %x", relay.Host, relay.Region, pub[:4])
@@ -430,18 +486,15 @@ func (t *derpTransport) onPacket(src [32]byte, pkt []byte) {
 	}
 }
 
-// loadRelays builds the node list for the preferred region. If the public map
+// loadRelays builds the node list for the region in force. If the public map
 // cannot be read, the known Sydney nodes are used so a transient
 // control-plane failure does not disable the fallback.
 func (t *derpTransport) loadRelays(ctx context.Context) {
-	region := t.preferred
-	if region == "" {
-		region = strings.TrimSpace(os.Getenv("EGRESS_DERP_REGION"))
-	}
-	if region == "" {
-		region = derpDefaultRegion
-	}
-	relays, err := fetchDERPRelays(ctx, region)
+	t.mu.Lock()
+	region := t.regionHintLocked()
+	priority := t.regionPriorityLocked()
+	t.mu.Unlock()
+	relays, err := fetchDERPRelays(ctx, region, priority)
 	if err != nil || len(relays) == 0 {
 		t.log.Printf("derp: no relays for region %q (%v)", region, err)
 		if region == derpDefaultRegion {
@@ -449,13 +502,38 @@ func (t *derpTransport) loadRelays(ctx context.Context) {
 		}
 	}
 	t.mu.Lock()
-	if len(t.relays) == 0 {
+	if t.relaysFor != region || len(t.relays) == 0 {
 		t.relays = relays
+		t.relaysFor = region
+		t.next = 0
 		if len(relays) > 0 {
 			t.region = relays[0].Region
 		}
 	}
 	t.mu.Unlock()
+}
+
+// regionHintLocked is the region an endpoint should use now: an explicit
+// override, then the control plane's current region, then the old environment
+// default. The caller holds t.mu.
+func (t *derpTransport) regionHintLocked() string {
+	if t.preferred != "" {
+		return t.preferred
+	}
+	if t.desired != "" {
+		return t.desired
+	}
+	if env := strings.TrimSpace(os.Getenv("EGRESS_DERP_REGION")); env != "" {
+		return env
+	}
+	return derpDefaultRegion
+}
+
+func (t *derpTransport) regionPriorityLocked() []string {
+	if len(t.plan.Priority) > 0 {
+		return append([]string(nil), t.plan.Priority...)
+	}
+	return append([]string(nil), regionPriority...)
 }
 
 func defaultDERPRelays() []derp.Relay {
@@ -466,7 +544,7 @@ func defaultDERPRelays() []derp.Relay {
 	}
 }
 
-func fetchDERPRelays(ctx context.Context, want string) ([]derp.Relay, error) {
+func fetchDERPRelays(ctx context.Context, want string, priority []string) ([]derp.Relay, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, derpMapURL, nil)
@@ -511,7 +589,7 @@ func fetchDERPRelays(ctx context.Context, want string) ([]derp.Relay, error) {
 			MapID: mapID, ID: region.RegionID, Code: region.RegionCode, Name: region.RegionName,
 		})
 	}
-	ordered := orderDERPRegions(regions, want)
+	ordered := orderDERPRegionsWith(regions, want, priority)
 	if len(ordered) == 0 {
 		return nil, errors.New("derp map has no regions")
 	}
@@ -553,18 +631,26 @@ type derpRegion struct {
 // same region first and can still pair.
 var regionPriority = []string{"syd", "sin", "fra", "iad", "sfo", "tok"}
 
-// orderDERPRegions returns the regions sorted by preference: the wanted code
-// first when it is present, then regionPriority in order, then any region not
+// orderDERPRegions returns the regions sorted by the built-in preference.
+func orderDERPRegions(regions []derpRegion, want string) []derpRegion {
+	return orderDERPRegionsWith(regions, want, regionPriority)
+}
+
+// orderDERPRegionsWith returns the regions sorted by preference: the wanted
+// code first when it is present, then priority in order, then any region not
 // named in the list by ascending region id. The ordering is deterministic for
 // a given map and preference, which is what lets two ends agree on a fallback.
-func orderDERPRegions(regions []derpRegion, want string) []derpRegion {
+func orderDERPRegionsWith(regions []derpRegion, want string, priority []string) []derpRegion {
+	if len(priority) == 0 {
+		priority = regionPriority
+	}
 	rank := func(code string) int {
-		for i, c := range regionPriority {
+		for i, c := range priority {
 			if strings.EqualFold(c, code) {
 				return i
 			}
 		}
-		return len(regionPriority)
+		return len(priority)
 	}
 	out := append([]derpRegion(nil), regions...)
 	sort.SliceStable(out, func(i, j int) bool {
@@ -578,6 +664,145 @@ func orderDERPRegions(regions []derpRegion, want string) []derpRegion {
 		return out[i].ID < out[j].ID
 	})
 	return out
+}
+
+// refreshRegionPlan adopts the control plane's current region. A move closes
+// the live relay connection so the next loop reconnects in the published
+// region; the hub and every client read the same plan, so the pairing moves
+// together instead of one end guessing.
+func (t *derpTransport) refreshRegionPlan(ctx context.Context) {
+	t.mu.Lock()
+	explicit := t.preferred != ""
+	t.mu.Unlock()
+	if explicit {
+		return
+	}
+	plan, err := fetchDERPRegionPlan(ctx)
+	if err != nil {
+		t.mu.Lock()
+		if t.planErr != err.Error() {
+			t.log.Printf("derp: region plan: %v", err)
+			t.planErr = err.Error()
+		}
+		t.mu.Unlock()
+		return
+	}
+	t.mu.Lock()
+	t.plan = plan
+	t.planLoaded = true
+	t.planErr = ""
+	moved := t.desired != "" && !strings.EqualFold(t.desired, plan.Current)
+	first := t.desired == ""
+	t.desired = plan.Current
+	if moved || first {
+		t.relays = nil
+		t.relaysFor = ""
+		t.next = 0
+		t.probeAt = time.Time{}
+		t.probeDelay = 0
+		t.connectedAt = time.Time{}
+	}
+	if strings.EqualFold(plan.Current, plan.Preferred) {
+		t.probeDelay = 0
+		t.probeAt = time.Time{}
+	}
+	t.mu.Unlock()
+	if moved {
+		t.log.Printf("derp: control plane moved the relay region to %q (epoch %d)", plan.Current, plan.Epoch)
+		t.closeClient()
+	}
+}
+
+// connectionWasBrief reports whether the relay ended shortly after it was
+// established, which counts as a failure rather than a planned move.
+func (t *derpTransport) connectionWasBrief() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.connectedAt.IsZero() && time.Since(t.connectedAt) < time.Minute
+}
+
+// noteFailure counts a failed relay attempt and returns a report only once the
+// sustained-failure threshold is met for the current plan epoch. Reporting
+// once per epoch is what keeps two devices from skipping a region.
+func (t *derpTransport) noteFailure() (region string, epoch int, report bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	if t.lastFailure.IsZero() || now.Sub(t.lastFailure) > derpFailureWindow {
+		t.failures = 0
+	}
+	t.failures++
+	t.lastFailure = now
+	if t.failures < derpFailureThreshold || !t.planLoaded || t.reported == t.plan.Epoch {
+		return "", 0, false
+	}
+	t.reported = t.plan.Epoch
+	return t.plan.Current, t.plan.Epoch, true
+}
+
+func (t *derpTransport) reportRegionFailure(region string, epoch int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := reportDERPRegionFailure(ctx, region, epoch); err != nil {
+		t.log.Printf("derp: report region failure: %v", err)
+	}
+}
+
+// probePreferredRegion tests the preferred region without switching to it. It
+// backs off after every attempt and only asks the control plane to return once
+// a relay there answers, so a flapping region does not pull the pair back
+// immediately.
+func (t *derpTransport) probePreferredRegion(ctx context.Context) {
+	t.mu.Lock()
+	if !t.planLoaded || t.preferred != "" || strings.EqualFold(t.plan.Current, t.plan.Preferred) {
+		t.mu.Unlock()
+		return
+	}
+	if !t.probeAt.IsZero() && time.Now().Before(t.probeAt) {
+		t.mu.Unlock()
+		return
+	}
+	preferred := t.plan.Preferred
+	priority := append([]string(nil), t.plan.Priority...)
+	delay := t.probeDelay
+	if delay == 0 {
+		delay = derpProbeBackoffMin
+	} else if delay < derpProbeBackoffMax {
+		delay *= 2
+		if delay > derpProbeBackoffMax {
+			delay = derpProbeBackoffMax
+		}
+	}
+	t.probeDelay = delay
+	t.probeAt = time.Now().Add(delay)
+	t.mu.Unlock()
+
+	relays, err := fetchDERPRelays(ctx, preferred, priority)
+	if err != nil {
+		t.log.Printf("derp: probe region %q: %v", preferred, err)
+		return
+	}
+	reachable := false
+	for _, relay := range relays {
+		dialer := net.Dialer{Timeout: 5 * time.Second}
+		conn, cerr := dialer.DialContext(ctx, "tcp", net.JoinHostPort(relay.Host, relay.Port))
+		if cerr == nil {
+			conn.Close()
+			reachable = true
+			break
+		}
+	}
+	if !reachable {
+		t.log.Printf("derp: preferred region %q still unreachable", preferred)
+		return
+	}
+	actx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := reportDERPRegionProbe(actx, preferred, true); err != nil {
+		t.log.Printf("derp: report region probe: %v", err)
+		return
+	}
+	t.log.Printf("derp: preferred region %q reachable, asked the control plane to move back", preferred)
 }
 
 // Status reports the connection state for the local status page.
