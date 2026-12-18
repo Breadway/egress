@@ -75,6 +75,18 @@ type directExit struct {
 	// present is true while the exit peer may exist in the kernel, including
 	// one left by a previous process, so cleanup removes it exactly once.
 	present bool
+	// handshake reports the age of the exit peer's last WireGuard handshake.
+	// It is a field so tests can drive the stale gate without a kernel peer.
+	handshake func(dev, pubkey string) (time.Duration, bool)
+	// peerSince anchors the grace window for a peer that has not handshaked
+	// yet: when it was installed, or when it was last seen fresh.
+	peerSince time.Time
+	// retryAfter suppresses re-probing a stale exit until the backoff passes,
+	// so assigned prefixes stay on the hub instead of flapping back to a
+	// peer that is not answering.
+	retryAfter time.Time
+	// staleNoted keeps the stale-exit log line to once per stale episode.
+	staleNoted bool
 
 	wake chan struct{}
 }
@@ -83,14 +95,32 @@ type directExit struct {
 // WireGuard service. 7108 belongs to the Aegis relay.
 const directExitLocal = "127.0.0.1:7109"
 
+const (
+	// exitHandshakeStale matches the exit router health window: an exit
+	// with no handshake this old is not a candidate there, and on the
+	// client it must not keep assigned prefixes either. Without this gate
+	// a dead exit peer blackholes its prefixes while the shared DERP
+	// transport still reports connected, because that only proves the
+	// relay is up, not that the far end answers WireGuard.
+	exitHandshakeStale = 5 * time.Minute
+	// exitHandshakeGrace bounds the provisional install of a peer that has
+	// never handshaked: traffic gets this long to trigger a first
+	// handshake before the gate sends the prefixes back to the hub.
+	exitHandshakeGrace = 2 * time.Minute
+	// exitStaleRetryBackoff is how long a stale exit stays suppressed
+	// before the client provisionally reinstalls it and tries again.
+	exitStaleRetryBackoff = time.Minute
+)
+
 func newDirectExit(plat peerSetter, dev string, relay *derpTransport, logger *log.Logger) *directExit {
 	return &directExit{
-		plat:   plat,
-		dev:    dev,
-		relay:  relay,
-		log:    logger,
-		choice: loadExitChoice(),
-		wake:   make(chan struct{}, 1),
+		plat:      plat,
+		dev:       dev,
+		relay:     relay,
+		log:       logger,
+		choice:    loadExitChoice(),
+		handshake: handshakeAge,
+		wake:      make(chan struct{}, 1),
 	}
 }
 
@@ -332,6 +362,11 @@ func (d *directExit) reconcile(ctx context.Context) {
 		d.relayKey = ex.RelayKey
 		// A peer for this exit may survive from a previous process.
 		d.present = true
+		// A new tunnel or peer identity gets a clean freshness slate: the
+		// old peer's handshake age says nothing about this one.
+		d.peerSince = time.Time{}
+		d.retryAfter = time.Time{}
+		d.staleNoted = false
 	}
 	tunnel := d.tunnel
 	assign := d.assign
@@ -365,6 +400,17 @@ func (d *directExit) reconcile(ctx context.Context) {
 		}
 	}
 	if !tunnel.Connected() || len(exitPrefixes) == 0 {
+		d.fallback(ctx)
+		return
+	}
+	if stale, age, known, justStale := d.exitStale(ex.PubKey, time.Now()); stale {
+		if justStale {
+			if known {
+				d.log.Printf("split: exit %s handshake is %s old; assigned prefixes back on the cloud exit until it answers again", ex.ID, age.Round(time.Second))
+			} else {
+				d.log.Printf("split: exit %s has not handshaked; assigned prefixes back on the cloud exit until it answers", ex.ID)
+			}
+		}
 		d.fallback(ctx)
 		return
 	}
@@ -422,6 +468,63 @@ func (d *directExit) reconcile(ctx context.Context) {
 	}
 }
 
+// exitStale reports whether the exit peer has stopped answering WireGuard,
+// so its assigned prefixes belong back on the hub peer. A tunnel reporting
+// Connected only proves the local transport is up: over DERP that is the
+// shared relay connection, which stays up while the far end is gone, in the
+// wrong region, or never attached. The handshake age is the proof the far
+// end is there.
+//
+// A peer that has never handshaked gets a grace window from its install
+// (peerSince) to complete a first handshake on real traffic. Once stale,
+// the exit is suppressed for exitStaleRetryBackoff, then provisionally
+// reinstalled so a recovered exit is found again without operator action.
+// justStale is true only on the transition, for one log line per episode.
+func (d *directExit) exitStale(pubkey string, now time.Time) (bool, time.Duration, bool, bool) {
+	hs := d.handshake
+	if hs == nil {
+		hs = handshakeAge
+	}
+	age, known := hs(d.dev, pubkey)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if known && age <= exitHandshakeStale {
+		// Fresh: anchor the grace window at now so a later stretch of
+		// missing handshake readings gets the full grace from here.
+		d.peerSince = now
+		d.retryAfter = time.Time{}
+		d.staleNoted = false
+		return false, age, known, false
+	}
+	if !d.retryAfter.IsZero() && now.Before(d.retryAfter) {
+		return true, age, known, false
+	}
+	markStale := func() (bool, time.Duration, bool, bool) {
+		d.retryAfter = now.Add(exitStaleRetryBackoff)
+		d.peerSince = time.Time{}
+		just := !d.staleNoted
+		d.staleNoted = true
+		return true, age, known, just
+	}
+	if known {
+		// Age past the stale window is proof on its own, even on the
+		// first tick after a restart with a leftover peer in the kernel.
+		return markStale()
+	}
+	if d.peerSince.IsZero() {
+		// First sighting since install or since the last stale episode:
+		// provisional install, traffic will trigger the first handshake.
+		d.peerSince = now
+		return false, age, known, false
+	}
+	if now.Sub(d.peerSince) <= exitHandshakeGrace {
+		return false, age, known, false
+	}
+	// Never handshaked past the grace window.
+	return markStale()
+}
+
 func containsPrefix(list []string, prefix string) bool {
 	for _, p := range list {
 		if p == prefix {
@@ -444,6 +547,11 @@ func (d *directExit) fallback(ctx context.Context) {
 	d.active = false
 	d.used = false
 	d.useID = ""
+	// The peer is coming out of the kernel, so the next install starts a
+	// fresh grace window. retryAfter is deliberately left alone: fallback
+	// is also the stale path, and clearing the suppression there would
+	// flap straight back onto the dead peer.
+	d.peerSince = time.Time{}
 	d.mu.Unlock()
 
 	if pub != "" && present {

@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"testing"
+	"time"
 
 	"egress/internal/core"
 	"egress/internal/split"
@@ -245,4 +246,110 @@ func TestDirectExitRecreatesTunnelOnSlotKeyChange(t *testing.T) {
 		t.Fatal("new slot key is not attached")
 	}
 	d.tunnel.Stop()
+}
+
+// staleGateExit builds a directExit with a fake tunnel reporting connected,
+// so reconcile reaches the handshake gate without a real DERP connection.
+func staleGateExit(hs func(dev, pubkey string) (time.Duration, bool)) (*directExit, *fakePeerPlatform, string) {
+	plat := &fakePeerPlatform{}
+	exitKey := b64Key(5)
+	relayKey := b64Key(4)
+	d := newDirectExit(plat, "wg0", newTestRelay(), log.New(io.Discard, "", 0))
+	d.handshake = hs
+	d.SetExits([]split.DirectExit{{
+		ID: "hestia", Transport: "derp", RelayKey: relayKey, PubKey: exitKey,
+	}})
+	d.SetAssignFunc(func(prefixes []string) map[string][]string {
+		out := map[string][]string{}
+		for _, p := range prefixes {
+			if p == "203.0.113.9" {
+				out["hestia"] = append(out["hestia"], p)
+			} else {
+				out[""] = append(out[""], p)
+			}
+		}
+		return out
+	})
+	d.mu.Lock()
+	d.tunnel = &fakeExitTunnel{local: "127.0.0.1:7109"}
+	d.pubkey = exitKey
+	d.kind = "derp"
+	d.relayKey = relayKey
+	d.mu.Unlock()
+	d.SetPrefixes([]string{"203.0.113.9"})
+	return d, plat, exitKey
+}
+
+func exitPeerAllowed(plat *fakePeerPlatform, pubkey string) []string {
+	var out []string
+	for _, c := range plat.calls {
+		if c.kind == "set" && c.pubkey == pubkey {
+			out = c.allowed
+		}
+	}
+	return out
+}
+
+// The school report behind EGRESS-320: assigned prefixes sat on an exit peer
+// whose handshake was 22 minutes old while the DERP transport still reported
+// connected, so every dial timed out. A stale handshake must send the
+// prefixes back to the hub peer instead.
+func TestDirectExitFallsBackWhenExitHandshakeStale(t *testing.T) {
+	age := 22 * time.Minute
+	d, plat, exitKey := staleGateExit(func(_, _ string) (time.Duration, bool) {
+		return age, true
+	})
+
+	d.reconcile(context.Background())
+	if got := exitPeerAllowed(plat, exitKey); len(got) != 0 {
+		t.Fatalf("exit peer allowed = %v, want no prefixes on a stale exit", got)
+	}
+	if got := exitPeerAllowed(plat, core.AegisPublicKey); !containsPrefix(got, "203.0.113.9/32") {
+		t.Fatalf("hub allowed = %v, want the assigned prefix back on the hub", got)
+	}
+
+	// Still stale inside the backoff: stays on the hub.
+	d.reconcile(context.Background())
+	if got := exitPeerAllowed(plat, exitKey); len(got) != 0 {
+		t.Fatalf("exit peer allowed = %v inside the retry backoff, want none", got)
+	}
+
+	// The exit answers again: prefixes move back to it.
+	age = 30 * time.Second
+	d.reconcile(context.Background())
+	if got := exitPeerAllowed(plat, exitKey); !containsPrefix(got, "203.0.113.9/32") {
+		t.Fatalf("exit peer allowed = %v after recovery, want the assigned prefix", got)
+	}
+}
+
+// A peer that never handshakes gets a grace window on real traffic, then the
+// same fallback, and a provisional retry once the backoff passes.
+func TestDirectExitNeverHandshakedFallsBackAfterGrace(t *testing.T) {
+	d, plat, exitKey := staleGateExit(func(_, _ string) (time.Duration, bool) {
+		return 0, false
+	})
+
+	// Provisional install inside the grace window.
+	d.reconcile(context.Background())
+	if got := exitPeerAllowed(plat, exitKey); !containsPrefix(got, "203.0.113.9/32") {
+		t.Fatalf("exit peer allowed = %v, want a provisional install inside grace", got)
+	}
+
+	// Grace expired with no handshake: back to the hub.
+	d.mu.Lock()
+	d.peerSince = time.Now().Add(-10 * time.Minute)
+	d.mu.Unlock()
+	d.reconcile(context.Background())
+	if got := exitPeerAllowed(plat, core.AegisPublicKey); !containsPrefix(got, "203.0.113.9/32") {
+		t.Fatalf("hub allowed = %v after grace expiry, want the assigned prefix", got)
+	}
+
+	// Backoff passed: provisional install again so a recovered exit is found.
+	d.mu.Lock()
+	d.retryAfter = time.Now().Add(-time.Second)
+	d.mu.Unlock()
+	d.reconcile(context.Background())
+	if got := exitPeerAllowed(plat, exitKey); !containsPrefix(got, "203.0.113.9/32") {
+		t.Fatalf("exit peer allowed = %v after backoff, want a provisional retry", got)
+	}
 }
