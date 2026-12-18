@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -184,16 +185,31 @@ func postReportWith(data []byte, transport *http.Transport) error {
 // every 15 seconds; retrying a rate-limited endpoint at that rate keeps its
 // per-IP bucket permanently exhausted, which is exactly how reports stopped
 // arriving for a whole testing session.
-var spoolRetryAfter time.Time
+var (
+	spoolMu         sync.Mutex
+	spoolRetryAfter time.Time
+	spoolInFlight   bool
+)
 
-// flushPendingReport sends a spooled install report, if any. It is cheap when
-// there is nothing to send: one stat call. Spooled reports older than
-// maxSpoolAge are dropped: a stale failure resurrected months later would
-// arrive looking like current device health.
+// sendReport is SendReport with a seam for tests that exercise background
+// flush timing without real network I/O.
+var sendReport = SendReport
+
+// FlushPendingReport starts delivering a spooled install report, if any,
+// without blocking the caller on network I/O. The supervisor calls this every
+// tick and must keep serving tunnel and route changes even when the report
+// endpoint is slow or unreachable. One flush runs at a time and a failed send
+// backs off for fifteen minutes. Spooled reports older than maxSpoolAge are
+// dropped: a stale failure resurrected months later would arrive looking like
+// current device health.
 func FlushPendingReport() {
-	if time.Now().Before(spoolRetryAfter) {
+	spoolMu.Lock()
+	if spoolInFlight || time.Now().Before(spoolRetryAfter) {
+		spoolMu.Unlock()
 		return
 	}
+	spoolMu.Unlock()
+
 	path := pendingReportPath()
 	info, err := os.Stat(path)
 	if err != nil {
@@ -212,15 +228,37 @@ func FlushPendingReport() {
 		_ = os.Remove(path)
 		return
 	}
-	if err := SendReport(data); err != nil {
-		// Back off hard: one attempt every fifteen minutes is enough for a
-		// report, and it lets a rate-limited bucket drain.
-		spoolRetryAfter = time.Now().Add(15 * time.Minute)
-		logx.Debugf("pending report still unsent: %v", err)
+
+	spoolMu.Lock()
+	if spoolInFlight || time.Now().Before(spoolRetryAfter) {
+		spoolMu.Unlock()
 		return
 	}
-	_ = os.Remove(path)
-	logx.Debugf("pending install report delivered")
+	spoolInFlight = true
+	spoolMu.Unlock()
+
+	go func() {
+		sendErr := sendReport(data)
+		if sendErr != nil {
+			spoolMu.Lock()
+			spoolRetryAfter = time.Now().Add(15 * time.Minute)
+			spoolInFlight = false
+			spoolMu.Unlock()
+			// Back off hard: one attempt every fifteen minutes is enough for
+			// a report, and it lets a rate-limited bucket drain.
+			logx.Debugf("pending report still unsent: %v", sendErr)
+			return
+		}
+		// Only remove the file if it still holds the payload just sent, so a
+		// newer report spooled during the send is not discarded.
+		if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, data) {
+			_ = os.Remove(path)
+		}
+		spoolMu.Lock()
+		spoolInFlight = false
+		spoolMu.Unlock()
+		logx.Debugf("pending install report delivered")
+	}()
 }
 
 // DeviceIdentity is the non-secret half of a device's tunnel identity, kept on

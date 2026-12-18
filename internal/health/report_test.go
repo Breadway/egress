@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -55,5 +56,83 @@ func TestSpooledReportStale(t *testing.T) {
 	}
 	if !spooledReportStale(nil, now, now) {
 		t.Error("empty payload must be stale")
+	}
+}
+
+func TestSpoolDirOverride(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("EGRESS_SPOOL_DIR", dir)
+	if got := platform.SpoolDir(); got != dir {
+		t.Fatalf("SpoolDir = %q, want %q", got, dir)
+	}
+	if got, want := pendingReportPath(), filepath.Join(dir, "egress-pending-report.json"); got != want {
+		t.Fatalf("pendingReportPath = %q, want %q", got, want)
+	}
+}
+
+// TestFlushPendingReportDoesNotBlock proves a slow report send runs off the
+// caller (the supervisor tick) and stays single-flight while in progress.
+func TestFlushPendingReportDoesNotBlock(t *testing.T) {
+	t.Setenv("EGRESS_SPOOL_DIR", t.TempDir())
+	spoolMu.Lock()
+	oldRetry, oldInFlight := spoolRetryAfter, spoolInFlight
+	spoolRetryAfter, spoolInFlight = time.Time{}, false
+	spoolMu.Unlock()
+	oldSend := sendReport
+	t.Cleanup(func() {
+		spoolMu.Lock()
+		spoolRetryAfter, spoolInFlight = oldRetry, oldInFlight
+		spoolMu.Unlock()
+		sendReport = oldSend
+	})
+
+	SpoolReport(spoolPayload(time.Now().UTC().Format(time.RFC3339)))
+	path := pendingReportPath()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	sendReport = func([]byte) error {
+		calls.Add(1)
+		close(started)
+		<-release
+		return nil
+	}
+
+	flushed := make(chan struct{})
+	go func() { FlushPendingReport(); close(flushed) }()
+	select {
+	case <-flushed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("FlushPendingReport blocked the caller")
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background report send did not start")
+	}
+	FlushPendingReport()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("concurrent flush calls = %d, want 1", got)
+	}
+	close(release)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		spoolMu.Lock()
+		inFlight := spoolInFlight
+		spoolMu.Unlock()
+		if !inFlight {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background flush did not finish")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("spool file still exists after delivery: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("sendReport calls = %d, want 1", got)
 	}
 }
