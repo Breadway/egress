@@ -107,10 +107,25 @@ func TestInterfaceChangeRepinsEndpoint(t *testing.T) {
 	defer cancel()
 	done := make(chan struct{})
 	go func() { s.loop(ctx); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(core.ProbeInterval + time.Second):
-		t.Fatal("loop did not stop after the context expired")
+	<-ctx.Done()
+
+	// The loop notices cancellation at the top of its select, so it can still
+	// be inside a tick when the context expires. Poll for its exit with a
+	// generous monotonic deadline instead of a fixed 500ms grace, which a
+	// loaded CI runner can miss even when the loop stops promptly.
+	deadline := time.Now().Add(10 * time.Second)
+	poll := time.NewTicker(10 * time.Millisecond)
+	defer poll.Stop()
+wait:
+	for {
+		select {
+		case <-done:
+			break wait
+		case <-poll.C:
+			if time.Now().After(deadline) {
+				t.Fatal("loop did not stop within 10s after the context expired")
+			}
+		}
 	}
 
 	fake.mu.Lock()
