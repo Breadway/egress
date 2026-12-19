@@ -67,14 +67,15 @@ func cmdUpdate(args []string) error {
 		fmt.Printf("up to date: build %s, this release is already applied\n", current)
 		return nil
 	}
-	cmp, err := update.CompareVersions(m.Version, current)
+	decision, err := checkManifestVersion(current, m)
 	if err != nil {
 		return err
 	}
-	if err := checkManifestVersion(current, m); err != nil {
-		return err
-	}
-	if cmp <= 0 && !m.Force {
+	switch decision {
+	case manifestAhead:
+		fmt.Printf("installed build %s is ahead of published %s; nothing to do\n", current, m.Version)
+		return nil
+	case manifestCurrent:
 		fmt.Printf("up to date: build %s, latest %s\n", current, m.Version)
 		return nil
 	}
@@ -122,18 +123,36 @@ func cmdUpdate(args []string) error {
 	return nil
 }
 
-// checkManifestVersion refuses a signed but older release. Without this a
-// replayed manifest can pin a device to a version with a known flaw; only an
-// explicit forced republish may move backwards.
-func checkManifestVersion(current string, m update.Manifest) error {
+type manifestVersionDecision int
+
+const (
+	manifestUpdateAvailable manifestVersionDecision = iota
+	manifestCurrent
+	manifestAhead
+)
+
+// checkManifestVersion classifies a verified manifest against the running
+// build. A validly signed older manifest is a no-op, not a failure: the
+// periodic update check exits 0 because the installed build is ahead of the
+// published release, and the older manifest is never applied. Malformed
+// versions remain errors, and an explicit forced republish may still move
+// backwards for rollback.
+func checkManifestVersion(current string, m update.Manifest) (manifestVersionDecision, error) {
 	cmp, err := update.CompareVersions(m.Version, current)
 	if err != nil {
-		return err
+		return manifestUpdateAvailable, err
 	}
-	if cmp < 0 && !m.Force {
-		return fmt.Errorf("refusing to downgrade from %s to %s (replayed or stale manifest)", current, m.Version)
+	switch {
+	case cmp < 0:
+		if m.Force {
+			return manifestUpdateAvailable, nil
+		}
+		return manifestAhead, nil
+	case cmp == 0 && !m.Force:
+		return manifestCurrent, nil
+	default:
+		return manifestUpdateAvailable, nil
 	}
-	return nil
 }
 
 // doAegisRequest builds a transport that dials the known Aegis address with

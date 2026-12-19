@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"egress/internal/update"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -183,23 +184,221 @@ func TestInstalledExePathOnLinux(t *testing.T) {
 	}
 }
 
-func TestCheckManifestVersionRefusesDowngrade(t *testing.T) {
-	older := update.Manifest{Version: "0.4.1"}
-	if err := checkManifestVersion("0.4.9", older); err == nil {
-		t.Fatal("a replayed older manifest was accepted")
+func TestCheckManifestVersionDecisions(t *testing.T) {
+	cases := []struct {
+		name    string
+		current string
+		m       update.Manifest
+		want    manifestVersionDecision
+		wantErr bool
+	}{
+		{"older non-forced manifest is ahead no-op", "0.5.19", update.Manifest{Version: "0.5.18"}, manifestAhead, false},
+		{"older forced manifest may roll back", "0.5.19", update.Manifest{Version: "0.5.18", Force: true}, manifestUpdateAvailable, false},
+		{"same version is current", "0.5.19", update.Manifest{Version: "0.5.19"}, manifestCurrent, false},
+		{"same version forced may republish", "0.5.19", update.Manifest{Version: "0.5.19", Force: true}, manifestUpdateAvailable, false},
+		{"newer manifest is available", "0.5.18", update.Manifest{Version: "0.5.19"}, manifestUpdateAvailable, false},
+		{"malformed manifest version", "0.5.19", update.Manifest{Version: "not-a-version"}, manifestUpdateAvailable, true},
+		{"malformed current version", "not-a-version", update.Manifest{Version: "0.5.19"}, manifestUpdateAvailable, true},
 	}
-	older.Force = true
-	if err := checkManifestVersion("0.4.9", older); err != nil {
-		t.Fatalf("forced republish refused: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := checkManifestVersion(tc.current, tc.m)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("decision = %d, want %d", got, tc.want)
+			}
+		})
 	}
-	same := update.Manifest{Version: "0.4.9"}
-	if err := checkManifestVersion("0.4.9", same); err != nil {
-		t.Fatalf("same version refused: %v", err)
+}
+
+func signedUpdateManifest(t *testing.T, priv ed25519.PrivateKey, version string, force bool) update.Manifest {
+	t.Helper()
+	m := update.Manifest{
+		Schema:   1,
+		Version:  version,
+		OS:       runtime.GOOS,
+		Arch:     runtime.GOARCH,
+		SHA256:   strings.Repeat("b", 64),
+		Size:     1024,
+		Released: "2026-11-12T00:00:00Z",
+		Force:    force,
 	}
-	newer := update.Manifest{Version: "0.5.0"}
-	if err := checkManifestVersion("0.4.9", newer); err != nil {
-		t.Fatalf("newer version refused: %v", err)
+	if err := update.Sign(&m, priv); err != nil {
+		t.Fatal(err)
 	}
+	return m
+}
+
+func withUpdateTestKey(t *testing.T, pub ed25519.PublicKey) {
+	t.Helper()
+	old := update.PublicKey
+	update.PublicKey = base64.StdEncoding.EncodeToString(pub)
+	t.Cleanup(func() { update.PublicKey = old })
+}
+
+func withUpdateTestState(t *testing.T) {
+	t.Helper()
+	old := updateStateFile
+	path := filepath.Join(t.TempDir(), "update-state.json")
+	updateStateFile = func() string { return path }
+	t.Cleanup(func() { updateStateFile = old })
+}
+
+func withoutDeviceIdentity(t *testing.T) {
+	t.Helper()
+	old := loadDeviceIdentity
+	loadDeviceIdentity = func() (deviceIdentity, error) { return deviceIdentity{}, nil }
+	t.Cleanup(func() { loadDeviceIdentity = old })
+}
+
+func setBuildVersion(t *testing.T, version string) {
+	t.Helper()
+	old := buildVersion
+	buildVersion = version
+	t.Cleanup(func() { buildVersion = old })
+}
+
+func captureUpdateStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = f
+	callErr := fn()
+	os.Stdout = old
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data), callErr
+}
+
+func updateManifestServer(t *testing.T, m update.Manifest) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/manifest" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(m)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestUpdateAheadOfPublishedIsNoop(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := updateManifestServer(t, signedUpdateManifest(t, priv, "0.5.18", false))
+	withUpdateTestKey(t, pub)
+	withUpdateTestState(t)
+	withoutDeviceIdentity(t)
+	setBuildVersion(t, "0.5.19")
+
+	for _, flag := range []string{"--check", "--apply"} {
+		t.Run(flag, func(t *testing.T) {
+			out, err := captureUpdateStdout(t, func() error {
+				return cmdUpdate([]string{flag, "--base", srv.URL})
+			})
+			if err != nil {
+				t.Fatalf("cmdUpdate %s: %v", flag, err)
+			}
+			want := "installed build 0.5.19 is ahead of published 0.5.18; nothing to do"
+			if !strings.Contains(out, want) {
+				t.Fatalf("output %q missing %q", out, want)
+			}
+			if strings.Contains(out, "update available") || strings.Contains(out, "updated to") {
+				t.Fatalf("output %q reported an update", out)
+			}
+		})
+	}
+}
+
+func TestUpdateEqualToPublished(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := updateManifestServer(t, signedUpdateManifest(t, priv, "0.5.19", false))
+	withUpdateTestKey(t, pub)
+	withUpdateTestState(t)
+	withoutDeviceIdentity(t)
+	setBuildVersion(t, "0.5.19")
+
+	out, err := captureUpdateStdout(t, func() error {
+		return cmdUpdate([]string{"--check", "--base", srv.URL})
+	})
+	if err != nil {
+		t.Fatalf("cmdUpdate: %v", err)
+	}
+	want := "up to date: build 0.5.19, latest 0.5.19"
+	if !strings.Contains(out, want) {
+		t.Fatalf("output %q missing %q", out, want)
+	}
+}
+
+func TestUpdateHardErrorsForOlderInvalidManifest(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withUpdateTestKey(t, pub)
+	withUpdateTestState(t)
+	withoutDeviceIdentity(t)
+	setBuildVersion(t, "0.5.19")
+
+	t.Run("bad signature", func(t *testing.T) {
+		m := signedUpdateManifest(t, priv, "0.5.18", false)
+		m.Signature = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+		srv := updateManifestServer(t, m)
+		if err := cmdUpdate([]string{"--check", "--base", srv.URL}); err == nil {
+			t.Fatal("older manifest with a bad signature was accepted")
+		}
+	})
+
+	t.Run("malformed version", func(t *testing.T) {
+		m := signedUpdateManifest(t, priv, "not-a-version", false)
+		srv := updateManifestServer(t, m)
+		if err := cmdUpdate([]string{"--check", "--base", srv.URL}); err == nil {
+			t.Fatal("signed manifest with a malformed version was accepted")
+		}
+	})
+
+	t.Run("malformed installed version", func(t *testing.T) {
+		old := buildVersion
+		buildVersion = "not-a-version"
+		defer func() { buildVersion = old }()
+		srv := updateManifestServer(t, signedUpdateManifest(t, priv, "0.5.18", false))
+		if err := cmdUpdate([]string{"--check", "--base", srv.URL}); err == nil {
+			t.Fatal("malformed installed version was accepted")
+		}
+	})
+
+	t.Run("missing update key", func(t *testing.T) {
+		old := update.PublicKey
+		update.PublicKey = ""
+		defer func() { update.PublicKey = old }()
+		srv := updateManifestServer(t, signedUpdateManifest(t, priv, "0.5.18", false))
+		if err := cmdUpdate([]string{"--check", "--base", srv.URL}); err == nil {
+			t.Fatal("missing update key was accepted")
+		}
+	})
 }
 
 // TestManifestFetchAndVerify runs the publisher half end to end: sign a
