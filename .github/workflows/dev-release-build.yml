@@ -9,7 +9,7 @@ name: dev release build
 # verification scaffolding, removed before merge.
 on:
   push:
-    branches: ['main', 'fix/infra-327-egress-builds']
+    branches: ['main']
   workflow_dispatch:
 
 permissions:
