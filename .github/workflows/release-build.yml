@@ -1,0 +1,156 @@
+name: release build
+
+# GitHub-hosted build half of the stable GUI release
+# (INFRA-327): Linux bakery build + Windows native build,
+# staging the same artifact sets the Forgejo release jobs
+# publish. The hestia bakery publisher is the sole stable
+# publisher (promotion gate enforced); it also receives the
+# Windows exe/zip/sha as release assets. The daemon keeps its
+# own signed channel and is not part of this workflow. The
+# feature-branch trigger is temporary verification scaffolding,
+# removed before merge.
+on:
+  push:
+    tags: ["v*", "!v*-rc.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Label for the workflow artifacts (no tag is created)"
+        required: true
+        default: "manual"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tauri build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: gui/frontend/package-lock.json
+
+      - name: build frontend
+        run: |
+          set -euo pipefail
+          cd gui/frontend
+          npm ci
+          npm run build
+
+      - name: build
+        run: cargo build --release --locked --manifest-path gui/src/Cargo.toml --target-dir target
+
+      - name: stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/release/egress-gui" "dist/egress-gui-x86_64"
+          strip "dist/egress-gui-x86_64"
+          sha256sum "dist/egress-gui-x86_64" | awk '{print $1}' > "dist/egress-gui-x86_64.sha256"
+          cp packaging/egress-gui.desktop dist/
+          cp bakery.toml dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: egress-gui-binaries
+          path: dist/
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: gui/frontend/package-lock.json
+
+      - name: build frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd gui/frontend
+          npm ci
+          npm run build
+
+      - name: build windows
+        shell: bash
+        run: cargo build --release --locked --manifest-path gui/src/Cargo.toml --target-dir target --target x86_64-pc-windows-msvc
+
+      - name: package windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="$(printf '%s' "${VERSION}" | sed 's#[^A-Za-z0-9._-]#-#g')"
+          mkdir -p "stage/egress-gui-${VERSION}-windows-x86_64"
+          cp "target/x86_64-pc-windows-msvc/release/egress-gui.exe" \
+            "stage/egress-gui-${VERSION}-windows-x86_64/egress-gui.exe"
+          cp deploy/windows-gui-README.txt \
+            "stage/egress-gui-${VERSION}-windows-x86_64/README.txt"
+          python3 - "stage/egress-gui-${VERSION}-windows-x86_64" \
+            "stage/egress-gui-${VERSION}-windows-x86_64.zip" <<'PY'
+          import pathlib, sys, zipfile
+          src, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+              for path in src.rglob("*"):
+                  archive.write(path, path.relative_to(src.parent))
+          PY
+          mkdir -p dist
+          cp "target/x86_64-pc-windows-msvc/release/egress-gui.exe" dist/egress-gui-windows-x86_64.exe
+          cp "stage/egress-gui-${VERSION}-windows-x86_64.zip" dist/
+          (cd dist && sha256sum "egress-gui-windows-x86_64.exe" \
+            "egress-gui-${VERSION}-windows-x86_64.zip" \
+            > "egress-gui-${VERSION}-windows-x86_64.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: egress-gui-windows
+          path: dist/
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: egress-gui-binaries
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: egress-gui-windows
+          path: windist
+
+      - name: publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "egress ${GITHUB_REF_NAME#v}" --generate-notes 2>/dev/null || true
+          gh release upload "${GITHUB_REF_NAME}" \
+            dist/egress-gui-x86_64 dist/egress-gui-x86_64.sha256 \
+            windist/egress-gui-windows-x86_64.exe windist/egress-gui-*-windows-x86_64.zip \
+            windist/egress-gui-*-windows-x86_64.sha256 --clobber

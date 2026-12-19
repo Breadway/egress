@@ -1,0 +1,62 @@
+name: dev release build
+
+# GitHub-hosted build half of the dev track (INFRA-327): builds
+# the egress GUI frontend and locked binary exactly as the
+# Forgejo dev-release build does. Publishing to the bakery dev
+# track stays with the hestia bakery publisher (egress-gui dev
+# entry); the daemon keeps its own signed channel and is not
+# part of this workflow. The feature-branch trigger is temporary
+# verification scaffolding, removed before merge.
+on:
+  push:
+    branches: ['main']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tauri build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: gui/frontend/package-lock.json
+
+      - name: build frontend
+        run: |
+          set -euo pipefail
+          cd gui/frontend
+          npm ci
+          npm run build
+
+      - name: build
+        run: cargo build --release --locked --manifest-path gui/src/Cargo.toml --target-dir target
+
+      - name: stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/release/egress-gui" "dist/egress-gui-x86_64"
+          strip "dist/egress-gui-x86_64"
+          sha256sum "dist/egress-gui-x86_64" | awk '{print $1}' > "dist/egress-gui-x86_64.sha256"
+          cp packaging/egress-gui.desktop dist/
+          cp bakery.toml dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: egress-gui-dev-binaries
+          path: dist/
