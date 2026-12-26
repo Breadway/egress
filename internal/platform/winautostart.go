@@ -14,6 +14,7 @@ import (
 var (
 	advapi32            = syscall.NewLazyDLL("advapi32.dll")
 	procRegOpenKeyExW   = advapi32.NewProc("RegOpenKeyExW")
+	procRegCreateKeyExW = advapi32.NewProc("RegCreateKeyExW")
 	procRegSetValueExW  = advapi32.NewProc("RegSetValueExW")
 	procRegCloseKey     = advapi32.NewProc("RegCloseKey")
 	procRegDeleteValueW = advapi32.NewProc("RegDeleteValueW")
@@ -38,14 +39,17 @@ func ProxyDir() string {
 // last error, so the third return of Call is 0 even on failure. Using it made
 // a missing key report "The operation completed successfully.", which named
 // neither the key nor the problem.
+//
+// The key is created when it is missing: a new Windows profile has no Run key
+// until something registers there.
 func RegSetString(subkey, name, value string) error {
 	sub, err := syscall.UTF16PtrFromString(subkey)
 	if err != nil {
 		return err
 	}
 	var key syscall.Handle
-	res, _, _ := procRegOpenKeyExW.Call(hkeyCurrentUser, uintptr(unsafe.Pointer(sub)),
-		0, keySetValue, uintptr(unsafe.Pointer(&key)))
+	res, _, _ := procRegCreateKeyExW.Call(hkeyCurrentUser, uintptr(unsafe.Pointer(sub)),
+		0, 0, 0, keySetValue, 0, uintptr(unsafe.Pointer(&key)), 0)
 	if res != 0 {
 		return syscall.Errno(res)
 	}

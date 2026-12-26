@@ -1093,6 +1093,9 @@ func TestRecordScanWritesProfile(t *testing.T) {
 }
 
 func TestRouteCommandsBuildIpRoute(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("ip route is Linux only")
+	}
 	if runtime.GOOS == "darwin" {
 		return
 	}

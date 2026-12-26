@@ -129,15 +129,16 @@ func (m *exitSlotManager) remove(client string) {
 	_ = os.Remove(filepath.Join(m.dir, client+".key"))
 }
 
+// close stops every slot and keeps the keys, so a restart serves each client
+// on the relay identity it already knows.
 func (m *exitSlotManager) close() {
 	m.mu.Lock()
-	clients := make([]string, 0, len(m.slots))
-	for client := range m.slots {
-		clients = append(clients, client)
-	}
-	m.mu.Unlock()
-	for _, client := range clients {
-		m.remove(client)
+	defer m.mu.Unlock()
+	for client, slot := range m.slots {
+		if slot.cancel != nil {
+			slot.cancel()
+		}
+		delete(m.slots, client)
 	}
 }
 

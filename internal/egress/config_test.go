@@ -3,6 +3,7 @@ package egress
 import (
 	"egress/internal/health"
 	"encoding/base64"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -69,14 +70,16 @@ func TestRenderedConfig(t *testing.T) {
 		Endpoint:   "152.69.174.7:7105",
 	})
 
-	for _, want := range []string{
+	want := []string{
 		"Address = 10.88.0.4/32",
 		"PrivateKey = MCqypbvCdUOQ3YIitFcch4jsAbxw75Kpr2YWm18KXW4=",
 		"PublicKey = " + aegisPublicKey,
 		"Endpoint = 152.69.174.7:7105",
-		"dev %i",
-		"Table = off",
-	} {
+	}
+	if runtime.GOOS != "windows" {
+		want = append(want, "dev %i", "Table = off")
+	}
+	for _, want := range want {
 		if !strings.Contains(cfg, want) {
 			t.Errorf("config is missing %q:\n%s", want, cfg)
 		}

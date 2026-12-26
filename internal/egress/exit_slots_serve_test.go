@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -47,7 +48,37 @@ func TestExitSlotKeyPersists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 		t.Fatalf("key mode = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestReplacedSlotDropsItsLink(t *testing.T) {
+	transport := &derpTransport{routes: map[[32]byte]*derpLink{}}
+	link, err := transport.Attach([32]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, current := &exitClientSlot{}, &exitClientSlot{}
+	cur := &activeExitLink{slot: link, owner: old, baseClosed: true}
+	cur.dropReplacedSlot(old)
+	if cur.slot == nil || !cur.baseClosed {
+		t.Fatal("the current slot was dropped")
+	}
+	cur.dropReplacedSlot(current)
+	if cur.slot != nil || cur.baseClosed || len(transport.routes) != 0 {
+		t.Fatal("the link on the replaced slot survived")
+	}
+}
+
+func TestClosingSlotsKeepsTheirKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "d-1.key")
+	if err := os.WriteFile(path, []byte("k"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := &exitSlotManager{dir: filepath.Dir(path), slots: map[string]*exitClientSlot{"d-1": {}}}
+	m.close()
+	if _, err := os.Stat(path); err != nil || len(m.slots) != 0 {
+		t.Fatalf("key: %v, slots left: %d", err, len(m.slots))
 	}
 }

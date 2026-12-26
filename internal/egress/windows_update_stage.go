@@ -73,6 +73,14 @@ func stageWindowsBinary(m update.Manifest, src string) (string, error) {
 // runWindowsUpdateTask registers and starts the task that applies the staged
 // release after this process exits.
 func runWindowsUpdateTask(m update.Manifest, staged string) error {
+	// The check runs every minute and an update can take longer than that.
+	// Registering the task again would disturb the one that is running.
+	if out, err := exec.Command("schtasks", "/query", "/tn", windowsUpdateTask, "/fo", "list").Output(); err == nil {
+		if status, _ := taskState(string(out)); strings.EqualFold(status, "Running") {
+			debugf("an update is already being applied")
+			return nil
+		}
+	}
 	splitArg := ""
 	if split.Enabled() {
 		splitArg = " --split"

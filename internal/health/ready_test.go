@@ -12,7 +12,7 @@ import (
 
 func TestReadyMarkerRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("TMPDIR", dir)
+	t.Setenv("EGRESS_SPOOL_DIR", dir)
 
 	if err := WriteReadyMarker(); err != nil {
 		t.Fatal(err)
@@ -38,7 +38,7 @@ func TestReadyMarkerRoundTrip(t *testing.T) {
 
 func TestReadyMarkerRejectsGarbage(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("TMPDIR", dir)
+	t.Setenv("EGRESS_SPOOL_DIR", dir)
 
 	for _, content := range []string{"", "not-a-pid\n", "0\n", "-4\n"} {
 		if err := os.WriteFile(filepath.Join(dir, "egress-ready"), []byte(content), 0644); err != nil {
@@ -53,6 +53,9 @@ func TestReadyMarkerRejectsGarbage(t *testing.T) {
 func TestPidAliveForAnotherUsersProcess(t *testing.T) {
 	// pid 1 belongs to root; an unprivileged test gets EPERM, which still
 	// proves the process exists.
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no pid 1")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("running as root; EPERM cannot be produced")
 	}
@@ -109,7 +112,7 @@ func (f readyFake) InstallWstunnel() (string, error)      { return "", nil }
 // the DNS port from satisfying install or verify.
 func TestCheckSupervisorLive(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("TMPDIR", dir)
+	t.Setenv("EGRESS_SPOOL_DIR", dir)
 
 	if err := CheckSupervisorLive(readyFake{active: false}, 0); err == nil {
 		t.Error("inactive service must fail even with a good marker")

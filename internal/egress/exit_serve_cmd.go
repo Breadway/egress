@@ -265,7 +265,18 @@ type exitClient struct {
 type activeExitLink struct {
 	base       *derpLink
 	slot       *derpLink
+	owner      *exitClientSlot // the slot identity that link belongs to
 	baseClosed bool
+}
+
+// dropReplacedSlot closes the slot link when its identity is no longer the
+// client's current one.
+func (l *activeExitLink) dropReplacedSlot(current *exitClientSlot) {
+	if l.slot == nil || current == nil || l.owner == current {
+		return
+	}
+	l.slot.Close()
+	l.slot, l.owner, l.baseClosed = nil, nil, false
 }
 
 // reconcileExitClients adds a WireGuard peer for every device that chose this
@@ -340,6 +351,16 @@ func reconcileExitClients(ctx context.Context, dev string, active map[string]exi
 			cur = &activeExitLink{}
 			links[pubkey] = cur
 		}
+		var slot *exitClientSlot
+		if slots != nil {
+			var serr error
+			if slot, serr = slots.ensure(c.ID); serr != nil {
+				appLogger().Printf("exit: slot for %s: %v", c.Label, serr)
+			}
+		}
+		// A region move replaces every slot. The link on the old one is dead,
+		// and the client needs the shared identity again until it has moved.
+		cur.dropReplacedSlot(slot)
 		// Stay on the shared base identity until a slot exists.
 		if relay != nil && cur.base == nil && !cur.baseClosed {
 			link, berr := relay.AttachDial(key, target)
@@ -349,12 +370,7 @@ func reconcileExitClients(ctx context.Context, dev string, active map[string]exi
 			cur.base = link
 			appLogger().Printf("exit: base link for %s over DERP", c.Label)
 		}
-		if slots == nil {
-			continue
-		}
-		slot, serr := slots.ensure(c.ID)
-		if serr != nil {
-			appLogger().Printf("exit: slot for %s: %v", c.Label, serr)
+		if slot == nil {
 			continue
 		}
 		if cur.slot == nil {
@@ -362,7 +378,7 @@ func reconcileExitClients(ctx context.Context, dev string, active map[string]exi
 			if lerr != nil {
 				return fmt.Errorf("slot relay link for %s: %w", c.Label, lerr)
 			}
-			cur.slot = link
+			cur.slot, cur.owner = link, slot
 			appLogger().Printf("exit: slot link for %s over DERP", c.Label)
 		}
 		// Once the client has sent on its slot, the shared base link is no
@@ -485,6 +501,19 @@ func ensureExitNATWith(run func(string, ...string) error, dev, wan string) error
 		add := append([]string{"-I", "FORWARD", "1"}, forward[2:]...)
 		if err := run("iptables", add...); err != nil {
 			return err
+		}
+	}
+	// The host's own services are not part of what is shared either. Replies
+	// and pings still pass; the tunnel's health checks use them.
+	input := [][]string{
+		{"-i", dev, "-s", core.TunnelSubnet, "-j", "DROP"},
+		{"-i", dev, "-s", core.TunnelSubnet, "-p", "icmp", "-j", "ACCEPT"},
+		{"-i", dev, "-s", core.TunnelSubnet, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"},
+	}
+	for _, rule := range input {
+		_ = run("iptables", append([]string{"-D", "INPUT"}, rule...)...)
+		if err := run("iptables", append([]string{"-I", "INPUT", "1"}, rule...)...); err != nil {
+			return fmt.Errorf("protect this machine: %w", err)
 		}
 	}
 	// Reinsert every time: a rule that merely exists can sit below an accept

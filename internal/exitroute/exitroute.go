@@ -208,10 +208,11 @@ func (r ProbeResult) Works() bool {
 }
 
 func nameMismatch(err error) bool {
-	var invalid x509.CertificateInvalidError
+	// An untrusted issuer is not a mismatch: it is what a filter that
+	// intercepts TLS on the exit's own network looks like.
 	var host x509.HostnameError
-	var unknown x509.UnknownAuthorityError
-	return errors.As(err, &invalid) || errors.As(err, &host) || errors.As(err, &unknown)
+	var invalid x509.CertificateInvalidError
+	return errors.As(err, &host) || errors.As(err, &invalid)
 }
 
 func served(status int) bool { return status >= 200 && status < 400 }

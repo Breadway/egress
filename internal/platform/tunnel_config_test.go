@@ -3,6 +3,7 @@ package platform
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -26,7 +27,7 @@ func TestWriteFileChanged(t *testing.T) {
 		t.Fatalf("differing file: changed=%v err=%v, want true/nil", changed, err)
 	}
 
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+	if info, err := os.Stat(path); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 		t.Fatalf("mode = %v err = %v, want 0600", info.Mode(), err)
 	}
 }

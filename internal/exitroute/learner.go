@@ -300,7 +300,7 @@ func (l *Learner) decide(ctx context.Context, r resolved, handshakes map[string]
 		site.CloudErr = r.cloud.Err.Error()
 	}
 	if r.cloud.Works() {
-		l.release(r.prefixes)
+		l.release(l.unshared(r.domain, r.prefixes))
 		site.State = SiteCloud
 		return site
 	}
@@ -345,7 +345,7 @@ func (l *Learner) decide(ctx context.Context, r resolved, handshakes map[string]
 		}
 	}
 
-	l.release(r.prefixes)
+	l.release(l.unshared(r.domain, r.prefixes))
 	// Every exit refused. Ask the direct path once more before publishing the
 	// verdict: the cloud probe ran before the exits were tried, and a site
 	// that answers directly must not be labelled blocked. Releasing above also
@@ -367,6 +367,15 @@ func (l *Learner) resolveAndProbeCloud(ctx context.Context, domain string) resol
 	if err != nil || len(ips) == 0 {
 		return out
 	}
+	// Feed names come from client reports. Never probe an address on the
+	// hub's own networks because a name points there.
+	public := ips[:0]
+	for _, raw := range ips {
+		if ip := net.ParseIP(raw).To4(); ip != nil && !special(ip) {
+			public = append(public, raw)
+		}
+	}
+	ips = public
 	if len(ips) > 6 {
 		ips = ips[:6]
 	}
@@ -416,6 +425,15 @@ func (l *Learner) probe(ctx context.Context, domain, ip string, mark int) ProbeR
 		return ProbeResult{Err: err}
 	}
 	defer conn.Close()
+	return l.probeConn(ctx, conn, domain)
+}
+
+// probeConn judges an established connection.
+func (l *Learner) probeConn(ctx context.Context, conn net.Conn, domain string) ProbeResult {
+	// The service runs without a deadline on ctx, so one server that accepts
+	// and then goes quiet would otherwise hold the whole cycle forever.
+	ctx, cancel := context.WithTimeout(ctx, 2*l.opts.Timeout)
+	defer cancel()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
@@ -540,6 +558,28 @@ func (l *Learner) release(prefixes []string) {
 	for exitID := range touched {
 		l.applyAllowed(exitID)
 	}
+}
+
+// unshared leaves out the prefixes that another site still reaches through an
+// exit. Unrelated names often share a CDN block, and releasing it for one of
+// them cut off the other until its next check.
+func (l *Learner) unshared(domain string, prefixes []string) []string {
+	needed := map[string]bool{}
+	for name, site := range l.state.Sites {
+		if name == domain || site.State != SiteExit {
+			continue
+		}
+		for _, prefix := range site.Prefixes {
+			needed[prefix] = true
+		}
+	}
+	var out []string
+	for _, prefix := range prefixes {
+		if !needed[prefix] {
+			out = append(out, prefix)
+		}
+	}
+	return out
 }
 
 // totalPrefixes is the global assignment count.
@@ -712,7 +752,7 @@ func (l *Learner) prune(seen map[string]bool, now time.Time) {
 		}
 		if now.After(site.Expires) {
 			delete(l.state.Sites, domain)
-			l.release(site.Prefixes)
+			l.release(l.unshared(domain, site.Prefixes))
 		}
 	}
 	// An assignment with no site behind it is stale.
@@ -722,12 +762,13 @@ func (l *Learner) prune(seen map[string]bool, now time.Time) {
 			live[prefix] = true
 		}
 	}
+	var stale []string
 	for prefix := range l.state.Assignments {
 		if !live[prefix] {
-			delete(l.state.Assignments, prefix)
-			l.removeRoute(prefix)
+			stale = append(stale, prefix)
 		}
 	}
+	l.release(stale)
 }
 
 // addRoute/removeRoute keep the main table in step. Routes carry no next hop:

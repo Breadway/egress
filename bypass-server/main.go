@@ -4,18 +4,14 @@
 //
 //   - a visitor applies with a name and why they need access, and gets a
 //     secret status link to bookmark;
-//   - the admin provisions by hand (new-device.sh), publishes the installer
-//     (publish-device.sh, optionally linked to the application), and reviews
-//     the application in the admin UI;
-//   - the applicant's status link then offers a set-your-own-password form,
-//     after which the username + chosen password downloads the installer.
+//   - the admin approves it, which issues a one-time enrollment invite;
+//   - the status link then serves a setup archive holding the shared
+//     installer and that invite. The device makes its own key when it runs.
 //
-// There are no user sessions: POST /download verifies the password and
-// returns the file in the same response. Status links are capability URLs
-// (128-bit claim tokens, stored hashed). The admin UI uses a signed session
-// cookie (per-login nonce) plus per-session CSRF tokens; the machine API (used by
-// publish-device.sh) keeps bearer-token auth. Secrets and client IPs are
-// never logged. The only external module is x/crypto.
+// There are no user sessions. Status links are capability URLs (128-bit claim
+// tokens, stored hashed). The admin UI uses a signed session cookie (per-login
+// nonce) plus per-session CSRF tokens; the desktop admin app uses a bearer
+// token. Secrets are never logged. The only external module is x/crypto.
 package main
 
 import (
@@ -49,40 +45,17 @@ const (
 	defaultAddr     = "127.0.0.1:7220"
 	defaultStateDir = "/var/lib/bypass"
 
-	maxFormBody    = 64 << 10
-	bcryptCost     = 12
-	applyPerHour   = 10
-	authFailsMax   = 10
-	authWindow     = 10 * time.Minute
-	sessionTTL     = 12 * time.Hour
-	sessionCookie  = "bypass_admin"
-	maxUsernameLen = 32
-	claimTTL       = 15 * time.Minute
+	maxFormBody   = 64 << 10
+	bcryptCost    = 12
+	applyPerHour  = 10
+	authFailsMax  = 10
+	authWindow    = 10 * time.Minute
+	sessionTTL    = 12 * time.Hour
+	sessionCookie = "bypass_admin"
 )
 
-var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 var validID = regexp.MustCompile(`^[0-9a-f]{16}$`)
 var validClaim = regexp.MustCompile(`^[0-9a-f]{32}$`)
-
-type user struct {
-	Hash string `json:"hash"`
-	// Password is the issued password in recoverable form so the applicant's
-	// status page can show it and offer a one-click download link. The file
-	// stays 0600 and readable only by the service account; Caddy discards
-	// access logs so the link never lands in a log. Anyone holding the
-	// status link already has full access to this account, so the link adds
-	// no new capability beyond it.
-	Password string `json:"password,omitempty"`
-	Binary   string `json:"binary"`
-	Label    string `json:"label"`
-	OS       string `json:"os,omitempty"`
-	Arch     string `json:"arch,omitempty"`
-	Peer     string `json:"peer,omitempty"`
-	Created  string `json:"created"`
-	// Downloads counts completed installer downloads.
-	Downloads    int    `json:"downloads,omitempty"`
-	LastDownload string `json:"last_download,omitempty"`
-}
 
 type application struct {
 	ID             string `json:"id"`
@@ -91,7 +64,6 @@ type application struct {
 	OS             string `json:"os,omitempty"`
 	Arch           string `json:"arch,omitempty"`
 	ClaimHash      string `json:"claim"`
-	LinkedUser     string `json:"user"`
 	Created        string `json:"created"`
 	Reviewed       bool   `json:"reviewed"`
 	ClaimedAt      string `json:"claimed_at,omitempty"`
@@ -116,7 +88,6 @@ type server struct {
 	dummy     []byte
 	mux       *http.ServeMux
 	mtx       sync.Mutex
-	usersMu   sync.Mutex
 	appsMu    sync.Mutex
 	devicesMu sync.Mutex
 	fails     map[string][]time.Time
@@ -175,16 +146,11 @@ func main() {
 	s.mux.HandleFunc("/apply", s.apply)
 	s.mux.HandleFunc("/status", s.status)
 	s.mux.HandleFunc("/setup/", s.setupArchive)
-	s.mux.HandleFunc("/download", s.download)
 	s.mux.HandleFunc("/admin/login", s.adminLogin)
 	s.mux.HandleFunc("/admin/logout", s.adminLogout)
 	s.mux.HandleFunc("/admin", s.adminDash)
 	s.mux.HandleFunc("/admin/applications", s.adminApplications)
 	s.mux.HandleFunc("/admin/applications/", s.adminApplicationDetail)
-	s.mux.HandleFunc("/admin/users", s.adminUsers)
-	s.mux.HandleFunc("/admin/users/", s.adminUserDetail)
-	s.mux.HandleFunc("/admin/api/users", s.adminAddUser)
-	s.mux.HandleFunc("/admin/api/link", s.adminLink)
 	s.mux.HandleFunc("/api/report", s.apiReport)
 	s.mux.HandleFunc("/api/support", s.apiSupport)
 	s.mux.HandleFunc("/api/heartbeat", s.apiHeartbeat)
@@ -202,16 +168,12 @@ func main() {
 	s.mux.HandleFunc("/api/exit/slot", s.apiExitSlot)
 	s.mux.HandleFunc("/api/exit/clients", s.apiExitClients)
 	s.mux.HandleFunc("/api/enroll", s.apiEnroll)
-	s.mux.HandleFunc("/admin/reports", s.adminReports)
 	s.mux.HandleFunc("/admin/split", s.adminSplit)
 	s.mux.HandleFunc("/admin/devices", s.adminDevices)
 	s.mux.HandleFunc("/admin/devices/", s.adminDeviceDetail)
 	s.mux.HandleFunc("/admin/exits", s.adminExits)
 	s.mux.HandleFunc("/admin/relay", s.adminRelay)
 	s.mux.HandleFunc("/admin/relay/", s.adminRelayDetail)
-	s.mux.HandleFunc("/admin/api/pending", s.adminPending)
-	s.mux.HandleFunc("/admin/api/claim", s.adminClaim)
-	s.mux.HandleFunc("/admin/api/release", s.adminRelease)
 	s.mux.HandleFunc("/admin/api/reissue", s.adminReissue)
 	s.mux.HandleFunc("/admin/api/overview", s.adminJSONOverview)
 	s.mux.HandleFunc("/admin/api/applications", s.adminJSONApplications)
@@ -554,7 +516,6 @@ var layoutTmpl = template.Must(template.New("layout").Parse(`<!doctype html>
 <a class="brand" href="/" aria-label="Home"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></a>
 <nav class="main">
 <a href="/apply"{{if eq .Nav "apply"}} class="active" aria-current="page"{{end}}>Apply</a>
-<a href="/download"{{if eq .Nav "download"}} class="active" aria-current="page"{{end}}>Download</a>
 {{if .Admin}}<a href="/admin"{{if eq .Nav "admin"}} class="active" aria-current="page"{{end}}>Admin</a>{{end}}
 </nav>
 </header>
@@ -738,7 +699,6 @@ func adminSubnav(active string) string {
 	return `<div class="subnav">` +
 		item("/admin", "Overview", "overview") +
 		item("/admin/applications", "Applications", "applications") +
-		item("/admin/users", "Download logins", "users") +
 		item("/admin/relay", "Relay", "relay") +
 		item("/admin/devices", "Devices", "devices") +
 		item("/admin/split", "Split feed", "split") +
@@ -758,7 +718,6 @@ func (s *server) landing(w http.ResponseWriter, r *http.Request) {
 </section>
 <div class="cta-grid">
 <a class="cta" href="/apply"><strong>Apply</strong><span>Two fields. Then a status page.</span></a>
-<a class="cta" href="/download"><strong>Download</strong><span>Approved devices.</span></a>
 <a class="cta" href="/status"><strong>Already applied?</strong><span>Open your status page.</span></a>
 </div>`)
 }
@@ -790,12 +749,10 @@ func applyPage(name, why, osValue, errMsg string) string {
 <select id="os" name="os">
 <option value="windows"%s>Windows</option>
 <option value="linux"%s>Linux</option>
-<option value="mac-arm64"%s>macOS (Apple Silicon)</option>
-<option value="mac-amd64"%s>macOS (Intel)</option>
 </select>
 <input type="text" name="website" class="hp" tabindex="-1" autocomplete="off" aria-hidden="true">
 <div class="actions"><button class="btn" type="submit">Submit</button></div>
-</form>`, alert, esc(name), esc(why), sel("windows"), sel("linux"), sel("mac-arm64"), sel("mac-amd64"))
+</form>`, alert, esc(name), esc(why), sel("windows"), sel("linux"))
 }
 
 func (s *server) apply(w http.ResponseWriter, r *http.Request) {
@@ -821,8 +778,9 @@ func (s *server) apply(w http.ResponseWriter, r *http.Request) {
 	why := strings.TrimSpace(r.FormValue("why"))
 	targetOS, targetArch := splitOSArch(r.FormValue("os"))
 	osValue := r.FormValue("os")
-	if osValue != "windows" && osValue != "linux" && osValue != "mac-arm64" && osValue != "mac-amd64" {
-		osValue = "windows"
+	if osValue != "windows" && osValue != "linux" {
+		s.renderNav(w, s.validSession(r), "apply", "Apply", applyPage(r.FormValue("name"), r.FormValue("why"), "", "Choose Windows or Linux."))
+		return
 	}
 	if r.FormValue("website") != "" {
 		// Honeypot: pretend a bot submission succeeded, without storing.
@@ -959,18 +917,12 @@ func (s *server) renderStatusPage(w http.ResponseWriter, r *http.Request, app *a
 	if key := r.URL.Query().Get("key"); key != "" {
 		setupHref += "?key=" + url.QueryEscape(key)
 	}
-	users := s.loadUsers()
-	var legacyHTML string
-	if u, ok := users[app.LinkedUser]; ok {
-		if stored, found := s.loadReport(u.Peer); found {
+	var deviceHTML string
+	if dev, ok := s.loadFleet().appDevice(*app); ok {
+		if stored, found := s.latestReport(dev.PubKey); found {
 			label, class := effectiveStatus(stored.Report)
-			latest := latestRelease(stored.Report.OS, stored.Report.Arch)
-			state := "up to date"
-			if latest != "" && stored.Report.Version != latest {
-				state = "update available: " + latest
-			}
-			legacyHTML = fmt.Sprintf(`<div class="card tight"><p style="margin:0">Device: <span class="pill %s">%s</span> build <strong>%s</strong><br><span class="muted">Reported %s &middot; %s</span></p></div>`,
-				class, esc(label), esc(stored.Report.Version), esc(timeAgo(stored.Received)), esc(state))
+			deviceHTML = fmt.Sprintf(`<div class="card tight"><p style="margin:0">Device: <span class="pill %s">%s</span> build <strong>%s</strong><br><span class="muted">Reported %s</span></p></div>`,
+				class, esc(label), esc(stored.Report.Version), esc(timeAgo(stored.Received)))
 		}
 	}
 
@@ -985,8 +937,8 @@ func (s *server) renderStatusPage(w http.ResponseWriter, r *http.Request, app *a
 	if errMsg != "" {
 		fmt.Fprintf(&b, `<div class="alert error">%s</div>`, esc(errMsg))
 	}
-	if legacyHTML != "" {
-		b.WriteString(legacyHTML)
+	if deviceHTML != "" {
+		b.WriteString(deviceHTML)
 	}
 
 	switch {
@@ -995,150 +947,26 @@ func (s *server) renderStatusPage(w http.ResponseWriter, r *http.Request, app *a
 	case !setupReady:
 		b.WriteString(`<div class="card"><h2>Preparing your installer</h2><p>Approved. Refresh in a few minutes.</p></div>`)
 	default:
+		steps := `<p>Download, extract, then right-click <code>egress.exe</code> and <strong>Run as administrator</strong>. Keep <code>enroll.txt</code> beside it.</p>`
+		if app.OS == "linux" {
+			steps = `<p>Download it, then run this in the folder it is in:</p>
+<pre>unzip egress-setup.zip -d egress-setup
+cd egress-setup
+chmod +x egress
+sudo ./egress install</pre>
+<p>It needs a 64-bit Intel or AMD machine with systemd.</p>`
+		}
 		fmt.Fprintf(&b, `<div class="card">
 <h2>Installer ready</h2>
-<p>Download, extract, then right-click <code>egress.exe</code> and <strong>Run as administrator</strong>. Keep <code>enroll.txt</code> beside it.</p>
+%s
 <p><a class="btn" href="%s">Download setup (.zip)</a></p>
-<details><summary>Manual setup and token</summary>
-<p>Run this in an administrator PowerShell with <code>enroll.txt</code> beside the exe:</p>
-<pre>.\\egress.exe install --enroll-token %s</pre>
-<p>Token: <code>%s</code></p>
+<details><summary>Setup token</summary>
+<p>Already in <code>enroll.txt</code>: <code>%s</code></p>
 </details>
 <p class="muted">The token works once.</p>
-</div>`, esc(setupHref), esc(app.EnrollToken), esc(app.EnrollToken))
+</div>`, steps, esc(setupHref), esc(app.EnrollToken))
 	}
 	s.renderNav(w, s.validSession(r), "", "Status", b.String())
-}
-
-func downloadPage(username, errMsg string) string {
-	alert := ""
-	if errMsg != "" {
-		alert = fmt.Sprintf(`<div class="alert error">%s</div>`, esc(errMsg))
-	}
-	return fmt.Sprintf(`<h1>Download</h1>
-%s
-<form method="post" action="/download" class="card">
-<label for="user">Username</label>
-<input id="user" name="username" autocomplete="username" required value="%s">
-<label for="pass">Password</label>
-<div class="field-row">
-<input id="pass" type="password" name="password" autocomplete="current-password" required>
-<button type="button" class="btn ghost small" data-reveal="pass">Show</button>
-</div>
-<div class="actions"><button class="btn" type="submit">Download</button></div>
-</form>`, alert, esc(username))
-}
-
-func (s *server) download(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	// GET carries credentials in the query string (one-click links from the
-	// applicant's status page); POST carries them in the form body. Both end
-	// up in r.Form and share the checks below.
-	if r.Method == http.MethodPost {
-		r.Body = http.MaxBytesReader(w, r.Body, maxFormBody)
-	}
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "unreadable submission", http.StatusBadRequest)
-		return
-	}
-	username := strings.ToLower(strings.TrimSpace(r.FormValue("username")))
-	// Trim the password too: a pasted value routinely carries a trailing
-	// newline, and generated passwords never contain whitespace, so a stray
-	// one is always a paste artefact rather than part of the secret.
-	password := strings.TrimSpace(r.FormValue("password"))
-	if r.Method == http.MethodGet && username == "" && password == "" {
-		s.renderNav(w, s.validSession(r), "download", "Download", downloadPage("", ""))
-		return
-	}
-	if !s.allow(s.fails, clientIP(r), authFailsMax, authWindow) {
-		http.Error(w, "too many attempts; try again later", http.StatusTooManyRequests)
-		return
-	}
-
-	users := s.loadUsers()
-	u, known := users[username]
-	hash := s.dummy
-	if known {
-		hash = []byte(u.Hash)
-	}
-	// Always run bcrypt so unknown users cost the same as known ones.
-	ok := bcrypt.CompareHashAndPassword(hash, []byte(password)) == nil && known
-
-	if !ok {
-		// Caddy discards access logs for this host, so a rejected attempt is
-		// only visible here. "He downloaded it" and "the password never
-		// worked" are otherwise indistinguishable.
-		log.Printf("download: rejected %q from %s", username, clientIP(r))
-		s.renderStatusNav(w, s.validSession(r), "download", "Download", http.StatusUnauthorized,
-			downloadPage(username, "Wrong username or password."))
-		return
-	}
-
-	path := filepath.Join(s.state, "binaries", filepath.Base(u.Binary))
-	f, err := os.Open(path)
-	if err != nil {
-		log.Printf("download: %q from %s has no installer at %s", username, clientIP(r), path)
-		http.Error(w, "installer is not available; contact the administrator", http.StatusServiceUnavailable)
-		return
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || info.IsDir() {
-		log.Printf("download: %q from %s has an unusable installer at %s", username, clientIP(r), path)
-		http.Error(w, "installer is not available; contact the administrator", http.StatusServiceUnavailable)
-		return
-	}
-	// Count the download. Best effort: a failed save must not block the file.
-	s.usersMu.Lock()
-	current := s.loadUsers()
-	if fresh, ok := current[username]; ok {
-		fresh.Downloads++
-		fresh.LastDownload = time.Now().UTC().Format(time.RFC3339)
-		current[username] = fresh
-		u = fresh
-		_ = s.saveUsers(current)
-	}
-	s.usersMu.Unlock()
-	log.Printf("download: %q from %s sent %s (%d bytes)", username, clientIP(r), filepath.Base(u.Binary), info.Size())
-	// Serve under the stored binary name: Windows, Linux and macOS builds all
-	// have different naming, and the label alone cannot reconstruct it.
-	filename := filepath.Base(u.Binary)
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
-	w.Header().Set("Cache-Control", "no-store")
-	http.ServeContent(w, r, filename, info.ModTime(), f)
-}
-
-func (s *server) loadUsers() map[string]user {
-	data, err := os.ReadFile(filepath.Join(s.state, "users.json"))
-	if err != nil {
-		return map[string]user{}
-	}
-	var users map[string]user
-	if err := json.Unmarshal(data, &users); err != nil {
-		return map[string]user{}
-	}
-	return users
-}
-
-func (s *server) saveUsers(users map[string]user) error {
-	data, err := json.MarshalIndent(users, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := filepath.Join(s.state, "users.json.new")
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, filepath.Join(s.state, "users.json")); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
 }
 
 func (s *server) loadApplications() []application {
@@ -1392,17 +1220,6 @@ func (s *server) adminApplications(w http.ResponseWriter, r *http.Request) {
 			app.Reviewed = true
 			app.ClaimedAt = ""
 			app.ProvisionError = ""
-		case "link":
-			username := strings.ToLower(strings.TrimSpace(r.FormValue("username")))
-			if _, ok := s.loadUsers()[username]; !ok {
-				s.appsMu.Unlock()
-				http.Error(w, "no such download login; publish it first", http.StatusBadRequest)
-				return
-			}
-			app.LinkedUser = username
-			app.Reviewed = true
-			app.ClaimedAt = ""
-			app.ProvisionError = ""
 		case "reissue":
 			app.Reviewed = true
 			app.ClaimedAt = ""
@@ -1487,321 +1304,4 @@ func (s *server) adminApplications(w http.ResponseWriter, r *http.Request) {
 		b.WriteString(`</tbody></table></div>`)
 	}
 	s.renderNav(w, true, "admin", "Applications", b.String())
-}
-
-func (s *server) adminUsers(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
-		return
-	}
-	if r.Method == http.MethodPost {
-		if !s.checkCSRF(r) {
-			http.Error(w, "bad csrf token", http.StatusForbidden)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxFormBody)
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, "unreadable", http.StatusBadRequest)
-			return
-		}
-		username := strings.ToLower(strings.TrimSpace(r.FormValue("username")))
-		if !validName.MatchString(username) {
-			http.Error(w, "bad username", http.StatusBadRequest)
-			return
-		}
-		action := r.FormValue("action")
-		s.usersMu.Lock()
-		users := s.loadUsers()
-		u, ok := users[username]
-		s.usersMu.Unlock()
-		if !ok {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-
-		switch action {
-		case "reset":
-			password, err := randomPassword()
-			if err != nil {
-				http.Error(w, "could not generate password", http.StatusInternalServerError)
-				return
-			}
-			hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
-			if err != nil {
-				http.Error(w, "could not hash", http.StatusInternalServerError)
-				return
-			}
-			s.usersMu.Lock()
-			users = s.loadUsers()
-			u, ok = users[username]
-			if !ok {
-				s.usersMu.Unlock()
-				http.Error(w, "not found", http.StatusNotFound)
-				return
-			}
-			u.Hash = string(hash)
-			u.Password = password
-			users[username] = u
-			err = s.saveUsers(users)
-			s.usersMu.Unlock()
-			if err != nil {
-				http.Error(w, "could not save", http.StatusInternalServerError)
-				return
-			}
-			s.renderUsersPage(w, r, fmt.Sprintf(
-				`New password for <strong>%s</strong>: <code>%s</code>`, esc(username), esc(password)))
-			return
-
-		case "revoke":
-			// Remove the peer first. If that fails, keep the login so the
-			// admin can retry rather than believing access was revoked.
-			if u.Peer != "" {
-				if err := revokePeer(u.Peer); err != nil {
-					log.Printf("revoke %s: peer removal failed: %v", username, err)
-					http.Error(w, "peer revocation failed: "+err.Error(), http.StatusInternalServerError)
-					return
-				}
-			}
-			s.usersMu.Lock()
-			users = s.loadUsers()
-			delete(users, username)
-			err := s.saveUsers(users)
-			s.usersMu.Unlock()
-			if err != nil {
-				log.Printf("revoke %s: user save failed: %v", username, err)
-				http.Error(w, "could not save", http.StatusInternalServerError)
-				return
-			}
-			log.Printf("revoke %s: done", username)
-			// Remove the binary too: a revoked download must not linger.
-			_ = os.Remove(filepath.Join(s.state, "binaries", filepath.Base(u.Binary)))
-			http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
-			return
-
-		default:
-			http.Error(w, "bad action", http.StatusBadRequest)
-			return
-		}
-	}
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	s.renderUsersPage(w, r, "")
-}
-
-func (s *server) renderUsersPage(w http.ResponseWriter, r *http.Request, noticeHTML string) {
-	var b strings.Builder
-	b.WriteString(`<div class="admin-head"><h1>Download logins</h1></div>`)
-	b.WriteString(adminSubnav("users"))
-	b.WriteString(`<p class="muted">Logins are the per-device installers from before token enrolment. Machines that installed since 17 Nov appear under <a href="/admin/devices">Devices</a>.</p>`)
-	if noticeHTML != "" {
-		fmt.Fprintf(&b, `<div class="alert ok">%s</div>`, noticeHTML)
-	}
-	rows := s.deviceRows()
-	fl := s.loadFleet()
-	if len(rows) == 0 {
-		b.WriteString(`<div class="table-wrap"><div class="empty"><strong>No logins.</strong></div></div>`)
-	} else {
-		b.WriteString(`<div class="table-wrap compact"><table><thead><tr><th>Login</th><th>Device</th><th>Status</th><th>Access</th><th></th></tr></thead><tbody>`)
-		for _, row := range rows {
-			u := row.User
-
-			device := esc(u.Label)
-			if extra := strings.TrimSpace(osLabel(u.OS, u.Arch) + " &middot; " + esc(u.Binary)); extra != "" {
-				device += `<span class="cell-sub">` + extra + `</span>`
-			}
-			device += fmt.Sprintf(`<span class="cell-sub">created %s</span>`, esc(displayTime(u.Created)))
-
-			status := reportPill(row.Stored)
-			// A login from the pre-token era can share its key with a device
-			// that enrolled later; point at that device so the two pages agree.
-			if d, ok := fl.devByPub[u.Peer]; ok {
-				status += fmt.Sprintf(`<span class="cell-sub">tracked as <a href="/admin/devices/%s">%s</a></span>`, esc(d.ID), esc(d.ID))
-			}
-			if row.Stored != nil {
-				if v := row.Stored.Report.Version; v != "" {
-					status += fmt.Sprintf(`<span class="cell-sub">build %s</span>`, esc(v))
-				}
-				if p := problemText(row.Stored.Report); p != "" {
-					status += fmt.Sprintf(`<span class="err-snip">%s</span>`, esc(p))
-				}
-				status += fmt.Sprintf(`<a class="cell-sub" href="/admin/reports?user=%s">open report</a>`, esc(row.Name))
-			}
-
-			downloads := `<span class="muted">never downloaded</span>`
-			if u.Downloads > 0 {
-				downloads = fmt.Sprintf(`%d downloads<span class="cell-sub">last %s</span>`,
-					u.Downloads, esc(displayTime(u.LastDownload)))
-			}
-			password := `<span class="cell-sub">hashed only, reset for a new one</span>`
-			if u.Password != "" {
-				password = `<span class="cell-sub"><code>` + esc(u.Password) + `</code></span>`
-			}
-
-			fmt.Fprintf(&b, `<tr>
-<td><a href="/admin/users/%s"><code>%s</code></a></td>
-<td>%s</td>
-<td>%s</td>
-<td>%s%s</td>
-<td><div class="row-actions">
-<form method="post" action="/admin/users">
-<input type="hidden" name="csrf" value="%s"><input type="hidden" name="username" value="%s">
-<input type="hidden" name="action" value="reset">
-<button class="btn ghost small" type="submit">Reset password</button></form>
-<form method="post" action="/admin/users" onsubmit="return confirm('Revoke this login, delete the installer, and remove the WireGuard peer?')">
-<input type="hidden" name="csrf" value="%s"><input type="hidden" name="username" value="%s">
-<input type="hidden" name="action" value="revoke">
-<button class="btn danger small" type="submit">Revoke</button></form></div></td></tr>`,
-				esc(row.Name), esc(row.Name), device, status, downloads, password,
-				s.csrfToken(r), esc(row.Name), s.csrfToken(r), esc(row.Name))
-		}
-		b.WriteString(`</tbody></table></div>`)
-	}
-	b.WriteString(`<p class="muted">Worst first. Reset shows a new password once.</p>`)
-	s.renderNav(w, true, "admin", "Logins", b.String())
-}
-
-// adminAddUser registers a download login: bearer token (publish-device.sh)
-// or an admin UI session with a valid CSRF token. Body is form-encoded:
-// username, password, label, binary.
-func (s *server) adminAddUser(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxFormBody)
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "unreadable", http.StatusBadRequest)
-		return
-	}
-	authed := s.bearerOK(r)
-	if !authed && s.validSession(r) && s.checkCSRF(r) {
-		authed = true
-	}
-	if !authed {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-	username := strings.ToLower(strings.TrimSpace(r.FormValue("username")))
-	// A newline here would be hashed and stored, and the password shown in
-	// the admin UI would then never work. Scripts post this field.
-	password := strings.TrimSpace(r.FormValue("password"))
-	label := strings.TrimSpace(r.FormValue("label"))
-	binary := filepath.Base(strings.TrimSpace(r.FormValue("binary")))
-	peer := strings.TrimSpace(r.FormValue("peer"))
-	targetOS := r.FormValue("os")
-	targetArch := r.FormValue("arch")
-	if targetOS != "windows" && targetOS != "linux" && targetOS != "darwin" {
-		targetOS = "windows"
-	}
-	if targetArch != "amd64" && targetArch != "arm64" {
-		if targetOS == "darwin" {
-			targetArch = "arm64"
-		} else {
-			targetArch = "amd64"
-		}
-	}
-	if !validName.MatchString(username) || len(username) > maxUsernameLen ||
-		len(password) < 12 || len(password) > 200 || label == "" || len(label) > 60 {
-		http.Error(w, "bad fields (username a-z0-9._-, password at least 12 chars, label required)", http.StatusBadRequest)
-		return
-	}
-	if peer != "" && !validWireGuardKey(peer) {
-		http.Error(w, "bad peer key", http.StatusBadRequest)
-		return
-	}
-	badName := true
-	switch targetOS {
-	case "windows":
-		badName = !strings.HasSuffix(binary, ".exe")
-	case "linux":
-		badName = strings.HasSuffix(binary, ".exe") || strings.Contains(binary, "-darwin-")
-	case "darwin":
-		badName = !strings.Contains(binary, "-darwin-"+targetArch)
-	}
-	if badName {
-		http.Error(w, "bad binary name for "+targetOS+"/"+targetArch, http.StatusBadRequest)
-		return
-	}
-	if info, err := os.Stat(filepath.Join(s.state, "binaries", binary)); err != nil || info.IsDir() {
-		http.Error(w, "binary is not on the server", http.StatusBadRequest)
-		return
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
-	if err != nil {
-		http.Error(w, "could not hash", http.StatusInternalServerError)
-		return
-	}
-
-	// Never overwrite: replacing the row would orphan the previous WireGuard
-	// peer (full tunnel access, linked from no admin screen) and reset the
-	// download audit trail. The operator revokes first, which removes the
-	// peer, then re-publishes.
-	s.usersMu.Lock()
-	defer s.usersMu.Unlock()
-	users := s.loadUsers()
-	if _, exists := users[username]; exists {
-		http.Error(w, "username exists; revoke it in the admin UI first, then re-publish", http.StatusConflict)
-		return
-	}
-	users[username] = user{
-		Hash: string(hash), Password: password, Binary: binary, Label: label,
-		OS: targetOS, Arch: targetArch, Peer: peer,
-		Created: time.Now().UTC().Format(time.RFC3339),
-	}
-	if err := s.saveUsers(users); err != nil {
-		http.Error(w, "could not save", http.StatusInternalServerError)
-		return
-	}
-	w.WriteHeader(http.StatusCreated)
-	fmt.Fprintln(w, "registered")
-}
-
-// adminLink attaches a download login to an application and marks it
-// reviewed, so the applicant's status link offers password setup. Same auth
-// as adminAddUser. Body: id, username.
-func (s *server) adminLink(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxFormBody)
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "unreadable", http.StatusBadRequest)
-		return
-	}
-	authed := s.bearerOK(r)
-	if !authed && s.validSession(r) && s.checkCSRF(r) {
-		authed = true
-	}
-	if !authed {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-	id := r.FormValue("id")
-	username := strings.ToLower(strings.TrimSpace(r.FormValue("username")))
-	if !validID.MatchString(id) || !validName.MatchString(username) {
-		http.Error(w, "bad fields", http.StatusBadRequest)
-		return
-	}
-	if _, ok := s.loadUsers()[username]; !ok {
-		http.Error(w, "no such download login", http.StatusBadRequest)
-		return
-	}
-	s.appsMu.Lock()
-	defer s.appsMu.Unlock()
-	app, ok := s.applicationByID(id)
-	if !ok {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-	app.LinkedUser = username
-	app.Reviewed = true
-	app.ClaimedAt = ""
-	app.ProvisionError = ""
-	if err := s.saveApplication(&app); err != nil {
-		http.Error(w, "could not save", http.StatusInternalServerError)
-		return
-	}
-	fmt.Fprintln(w, "linked")
 }

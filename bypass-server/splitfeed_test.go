@@ -44,6 +44,7 @@ func TestMergeAliasesFoldsLegacyFeed(t *testing.T) {
 }
 
 func TestSeedServesAliasDomains(t *testing.T) {
+	t.Setenv("BYPASS_FEED_AUTH_FROM", "2999-01-01")
 	s := &server{state: t.TempDir()}
 	alias := networkID("unknown|10.179.160.1")
 	legacy := s.loadFeed(alias)
@@ -181,6 +182,7 @@ func TestClaimRefreshLeasesAndExpires(t *testing.T) {
 }
 
 func TestSeedPublishesHubRelayKey(t *testing.T) {
+	t.Setenv("BYPASS_FEED_AUTH_FROM", "2999-01-01")
 	t.Setenv("EGRESS_HUB_RELAY_KEY", "hub-key-value")
 	s := &server{state: t.TempDir()}
 	req := httptest.NewRequest(http.MethodGet, "/api/seed?n="+networkID("test-net"), nil)
@@ -201,6 +203,7 @@ func TestSeedPublishesHubRelayKey(t *testing.T) {
 }
 
 func TestSeedPublishesDerpExit(t *testing.T) {
+	t.Setenv("BYPASS_FEED_AUTH_FROM", "2999-01-01")
 	dir := t.TempDir()
 	regPath := filepath.Join(dir, "exits.json")
 	t.Setenv("EGRESS_EXIT_REGISTRY", regPath)
@@ -246,6 +249,7 @@ func TestSeedPublishesDerpExit(t *testing.T) {
 }
 
 func TestSeedPublishesAssignments(t *testing.T) {
+	t.Setenv("BYPASS_FEED_AUTH_FROM", "2999-01-01")
 	dir := t.TempDir()
 	statusPath := filepath.Join(dir, "status.json")
 	t.Setenv("EGRESS_EXIT_STATUS", statusPath)
@@ -272,5 +276,33 @@ func TestSeedPublishesAssignments(t *testing.T) {
 	}
 	if body.Assignments["146.75.92.0/24"] != "hestia" {
 		t.Fatalf("assignments = %v, want the router assignment", body.Assignments)
+	}
+}
+
+func TestFeedRequiresAnEnrolledDevice(t *testing.T) {
+	s := peersTestServer(t, device{ID: "d-1", PubKey: testRelayKey, IP: "10.88.0.20", Status: "bound"})
+	seed := func(key string) int {
+		r := httptest.NewRequest(http.MethodGet, "/api/seed?n="+networkID("test-net"), nil)
+		if key != "" {
+			signAs(t, s, r, key)
+		}
+		w := httptest.NewRecorder()
+		s.apiSeed(w, r)
+		return w.Code
+	}
+	if got := seed(""); got != http.StatusUnauthorized {
+		t.Fatalf("anonymous seed = %d, want 401", got)
+	}
+	if got := seed(testRelayKey); got != http.StatusOK {
+		t.Fatalf("enrolled seed = %d, want 200", got)
+	}
+	w := httptest.NewRecorder()
+	s.apiBlockedReport(w, httptest.NewRequest(http.MethodPost, "/api/blocked-report", nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous report = %d, want 401", w.Code)
+	}
+	t.Setenv("BYPASS_FEED_AUTH_FROM", "2000-01-01")
+	if got := seed(""); got != http.StatusUnauthorized {
+		t.Fatalf("after the cutoff = %d, want 401", got)
 	}
 }

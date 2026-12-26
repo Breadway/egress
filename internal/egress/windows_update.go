@@ -72,6 +72,9 @@ func cmdUpdateApply(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := os.Setenv(platformpkg.UpdateApplyEnv, "1"); err != nil {
+		return err
+	}
 	return applyWindowsUpdate(*staged, installed, *task, *sha, *split, plat,
 		runInstallCommand,
 		func(backup, dst string) error {

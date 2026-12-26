@@ -110,12 +110,3 @@ func TestAdminExitsRequiresCSRF(t *testing.T) {
 		}
 	}
 }
-
-func TestInvitedApplicationNeedsNoLegacyBuild(t *testing.T) {
-	if !needsLegacyBuild(application{Reviewed: true}) {
-		t.Fatal("a reviewed application with no invite must be offered")
-	}
-	if needsLegacyBuild(application{Reviewed: true, DeviceID: "d-1"}) {
-		t.Fatal("an application with an invite must not be offered")
-	}
-}

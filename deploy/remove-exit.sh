@@ -12,7 +12,7 @@
 set -euo pipefail
 umask 077
 
-AEGIS_HOST="${AEGIS_HOST:-aegis}"
+AEGIS_HOST="${AEGIS_HOST:-charon}"
 AEGIS_DEV="${AEGIS_DEV:-wg0}"
 REGISTRY="${REGISTRY:-/var/lib/bypass/exits.json}"
 
