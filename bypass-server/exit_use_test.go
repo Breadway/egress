@@ -15,7 +15,8 @@ func useExit(t *testing.T, s *server, key, exit string, method string) *httptest
 		b, _ := json.Marshal(map[string]string{"exit": exit})
 		body = string(b)
 	}
-	r := httptest.NewRequest(method, "/api/exit/use?k="+key, strings.NewReader(body))
+	r := httptest.NewRequest(method, "/api/exit/use", strings.NewReader(body))
+	signAs(t, s, r, key)
 	w := httptest.NewRecorder()
 	s.apiExitUse(w, r)
 	return w

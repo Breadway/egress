@@ -18,7 +18,8 @@ const (
 func announceSlot(t *testing.T, s *server, exitKey, client, relayKey string) *httptest.ResponseRecorder {
 	t.Helper()
 	body, _ := json.Marshal(map[string]string{"client": client, "relay_key": relayKey})
-	r := httptest.NewRequest(http.MethodPost, "/api/exit/slot?k="+exitKey, strings.NewReader(string(body)))
+	r := httptest.NewRequest(http.MethodPost, "/api/exit/slot", strings.NewReader(string(body)))
+	signAs(t, s, r, exitKey)
 	w := httptest.NewRecorder()
 	s.apiExitSlot(w, r)
 	return w

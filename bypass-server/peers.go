@@ -162,7 +162,7 @@ func loadEndpoints() map[string]string {
 }
 
 func validRelayCredential(user, pass string) bool {
-	users, err := readRelayAuth(relayAuthPath)
+	users, err := readRelayAuth(relayAuthFilePath())
 	if err != nil {
 		return false
 	}

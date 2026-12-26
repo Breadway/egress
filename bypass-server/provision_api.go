@@ -21,6 +21,13 @@ type pendingApp struct {
 	Created string `json:"created"`
 }
 
+// needsLegacyBuild reports whether an application still waits for a per-device
+// build. Approval normally issues an enrollment invite, recorded as DeviceID;
+// building for those too would enroll a second device.
+func needsLegacyBuild(a application) bool {
+	return a.Reviewed && a.DeviceID == "" && a.LinkedUser == "" && a.ProvisionError == ""
+}
+
 func (s *server) adminPending(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -33,7 +40,7 @@ func (s *server) adminPending(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	pending := make([]pendingApp, 0)
 	for _, a := range s.loadApplications() {
-		if !a.Reviewed || a.LinkedUser != "" || a.ProvisionError != "" {
+		if !needsLegacyBuild(a) {
 			continue
 		}
 		if a.ClaimedAt != "" {
@@ -84,7 +91,7 @@ func (s *server) adminClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	if !a.Reviewed || a.LinkedUser != "" || a.ProvisionError != "" {
+	if !needsLegacyBuild(a) {
 		http.Error(w, "not claimable", http.StatusConflict)
 		return
 	}

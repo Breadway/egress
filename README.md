@@ -108,8 +108,10 @@ addresses (`10.88.0.0/24`); every other public `/admin` request still returns
 404, and the web admin remains the fallback for pages the app does not cover
 yet.
 
-Approving an application queues it. A pull-based provisioner on hermes picks
-it up, runs `new-device.sh --os <selected>`, uploads with
+Approving an application issues a one-time enrollment invite, and the status
+link serves the shared installer with it. Only a reviewed application with no
+invite is queued for a per-device build. A pull-based provisioner on hermes
+picks it up, runs `new-device.sh --os <selected>`, uploads with
 `publish-device.sh --os <selected>`, and links the login. It usually completes
 in under a minute. The applicant's status link then shows the issued login
 and a one-click download button. Aegis never initiates into the home network.

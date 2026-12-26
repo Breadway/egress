@@ -21,14 +21,25 @@ const interceptListen = "127.0.0.1:1081"
 func cmdIntercept(args []string) error {
 	fs := newFlagSet("intercept")
 	installCA := fs.Bool("install-ca", false, "install the local interception CA and enable the local proxy")
+	removeCA := fs.Bool("remove-ca", false, "disable interception, untrust the CA and delete its key")
 	status := fs.Bool("status", false, "report the CA fingerprint, trust and marker")
 	debug := fs.Bool("debug", false, "trace")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	setupLogging(resolveDebug(*debug))
-	if !*installCA && !*status {
-		return errors.New("usage: egress intercept --install-ca | --status")
+	if !*installCA && !*removeCA && !*status {
+		return errors.New("usage: egress intercept --install-ca | --remove-ca | --status")
+	}
+	if *removeCA {
+		if err := newPlatform().RequirePrivilege(); err != nil {
+			return err
+		}
+		if err := removeInterception(); err != nil {
+			return err
+		}
+		fmt.Println("removed the interception CA; restart the egress service or proxy, and the browser")
+		return nil
 	}
 	interceptor, err := split.LoadOrCreateInterceptor(split.ProfileDir())
 	if err != nil {
@@ -49,6 +60,16 @@ func cmdIntercept(args []string) error {
 	fmt.Printf("CA fingerprint: %s\ntrusted: %v\nenabled: %v\nproxy: %s\n",
 		interceptor.Fingerprint(), interceptor.Trusted(), markerErr == nil, interceptListen)
 	return nil
+}
+
+// removeInterception turns interception off and takes its CA out of the trust
+// stores.
+func removeInterception() error {
+	err := os.Remove(filepath.Join(split.ProfileDir(), interceptMarker))
+	if os.IsNotExist(err) {
+		err = nil
+	}
+	return errors.Join(err, split.RemoveInterceptionCA(split.ProfileDir()))
 }
 
 func interceptMarkerEnabled() bool {

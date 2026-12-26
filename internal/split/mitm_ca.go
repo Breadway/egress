@@ -290,18 +290,38 @@ func (i *Interceptor) installLinux() error {
 	if written == "" {
 		return errors.New("no system CA anchor directory found")
 	}
-	switch written {
-	case "/etc/ca-certificates/trust-source/anchors":
-		_ = exec.Command("trust", "extract-compat").Run()
-	case "/usr/local/share/ca-certificates":
-		_ = exec.Command("update-ca-certificates").Run()
-	case "/etc/pki/ca-trust/source/anchors":
-		_ = exec.Command("update-ca-trust", "extract").Run()
-	}
+	_ = refreshLinuxTrust(written)
 	if err := i.installNSS(); err != nil {
 		return fmt.Errorf("system anchor installed, but the browser NSS step failed: %w", err)
 	}
 	return nil
+}
+
+// refreshLinuxTrust rebuilds the bundles generated from one anchor directory.
+func refreshLinuxTrust(anchors string) error {
+	switch anchors {
+	case "/etc/ca-certificates/trust-source/anchors":
+		return exec.Command("trust", "extract-compat").Run()
+	case "/usr/local/share/ca-certificates":
+		return exec.Command("update-ca-certificates").Run()
+	case "/etc/pki/ca-trust/source/anchors":
+		return exec.Command("update-ca-trust", "extract").Run()
+	}
+	return nil
+}
+
+const nssNickname = "egress interception"
+
+// nssHome is the home of the user who ran sudo, or of the current user.
+func nssHome() string {
+	if user := strings.TrimSpace(os.Getenv("SUDO_USER")); user != "" && user != "root" {
+		home := filepath.Join("/home", user)
+		if info, err := os.Stat(home); err == nil && info.IsDir() {
+			return home
+		}
+	}
+	home, _ := os.UserHomeDir()
+	return home
 }
 
 func (i *Interceptor) installNSS() error {
@@ -310,15 +330,7 @@ func (i *Interceptor) installNSS() error {
 		// The system anchor is enough for browsers that use the system store.
 		return nil
 	}
-	home := ""
-	if user := strings.TrimSpace(os.Getenv("SUDO_USER")); user != "" && user != "root" {
-		if info, err := os.Stat(filepath.Join("/home", user)); err == nil && info.IsDir() {
-			home = filepath.Join("/home", user)
-		}
-	}
-	if home == "" {
-		home, _ = os.UserHomeDir()
-	}
+	home := nssHome()
 	if home == "" {
 		return errors.New("no home directory for the NSS database")
 	}
@@ -333,9 +345,85 @@ func (i *Interceptor) installNSS() error {
 	if err := os.WriteFile(pemPath, i.caPEM, 0644); err != nil {
 		return err
 	}
-	out, err := exec.Command(certutil, "-d", "sql:"+nss, "-A", "-t", "C,,", "-n", "egress interception", "-i", pemPath).CombinedOutput()
+	out, err := exec.Command(certutil, "-d", "sql:"+nss, "-A", "-t", "C,,", "-n", nssNickname, "-i", pemPath).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("certutil: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// RemoveInterceptionCA takes the CA out of the trust stores and deletes its
+// key. It reads the files directly so that removal never creates a new CA. The
+// certificate is kept when a store could not be cleaned, because Windows needs
+// it to find the entry on the next attempt.
+func RemoveInterceptionCA(dir string) error {
+	certPath := filepath.Join(dir, mitmCAPEM)
+	var errs []error
+	switch runtime.GOOS {
+	case "windows":
+		if data, err := os.ReadFile(certPath); err == nil {
+			cert, perr := parseCACertificate(data)
+			if perr != nil {
+				errs = append(errs, perr)
+				break
+			}
+			ca := &Interceptor{dir: dir, cert: cert}
+			if ca.trustedWindows() {
+				if out, derr := exec.Command("certutil", "-delstore", "Root", ca.thumbprint()).CombinedOutput(); derr != nil {
+					errs = append(errs, fmt.Errorf("certutil -delstore: %v: %s", derr, strings.TrimSpace(string(out))))
+				}
+			}
+		} else if !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+	case "linux":
+		for _, anchors := range linuxAnchorDirs {
+			err := os.Remove(filepath.Join(anchors, "egress-mitm.crt"))
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err == nil {
+				err = refreshLinuxTrust(anchors)
+			}
+			if err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if err := removeNSS(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := os.Remove(filepath.Join(dir, mitmCAKey)); err != nil && !os.IsNotExist(err) {
+		errs = append(errs, err)
+	}
+	if len(errs) == 0 {
+		if err := os.Remove(certPath); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// removeNSS deletes the CA from the invoking user's NSS database, if there is
+// one that holds it.
+func removeNSS() error {
+	home := nssHome()
+	if home == "" {
+		return nil
+	}
+	nss := filepath.Join(home, ".pki", "nssdb")
+	if _, err := os.Stat(filepath.Join(nss, "cert9.db")); err != nil {
+		return nil
+	}
+	certutil, err := exec.LookPath("certutil")
+	if err != nil {
+		return nil
+	}
+	if exec.Command(certutil, "-d", "sql:"+nss, "-L", "-n", nssNickname).Run() != nil {
+		return nil
+	}
+	if out, err := exec.Command(certutil, "-d", "sql:"+nss, "-D", "-n", nssNickname).CombinedOutput(); err != nil {
+		return fmt.Errorf("certutil -D: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

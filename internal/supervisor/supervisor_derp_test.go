@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"testing"
+	"time"
 
 	"egress/internal/core"
 )
@@ -76,5 +77,41 @@ func TestTrialUDPAtRestoresGivenEndpoint(t *testing.T) {
 	}
 	if len(f.endpoints) < 2 || f.endpoints[len(f.endpoints)-1] != "127.0.0.1:9999" {
 		t.Fatalf("endpoints = %v, want the trial address then the restore", f.endpoints)
+	}
+}
+
+// switchFake answers pings only on the endpoints listed in up.
+type switchFake struct {
+	relayFake
+	current string
+	up      map[string]bool
+}
+
+func (f *switchFake) EnsureEndpoint(addr string) error { f.current = addr; return nil }
+func (f *switchFake) Ping(string) bool                 { return f.up[f.current] }
+
+type idleTunneler struct{}
+
+func (idleTunneler) Ensure(context.Context) error { return nil }
+func (idleTunneler) Stop()                        {}
+
+func TestHealthyHubDERPStillTriesUDP(t *testing.T) {
+	const derp = "127.0.0.1:9999"
+	f := &switchFake{current: derp, up: map[string]bool{derp: true}}
+	sup := New(f, nil, idleTunneler{}, log.New(io.Discard, "", 0), true, true)
+	f.up[sup.tcfg.DirectEndpoint()] = true
+	stopped := false
+	sup.derpAddr, sup.derpStop = derp, func() { stopped = true }
+
+	failures, lastTrial := 0, time.Now()
+	if got := sup.tickHubDERP(context.Background(), &failures, &lastTrial); got != pathDERP || f.current != derp {
+		t.Fatalf("a trial ran before TrialInterval: path %v, endpoint %s", got, f.current)
+	}
+	lastTrial = time.Now().Add(-core.TrialInterval)
+	if got := sup.tickHubDERP(context.Background(), &failures, &lastTrial); got != pathUDP {
+		t.Fatalf("path = %v, want udp", got)
+	}
+	if !stopped || sup.Path() != "direct" {
+		t.Fatalf("stopped=%v path=%s", stopped, sup.Path())
 	}
 }

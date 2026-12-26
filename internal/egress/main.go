@@ -210,7 +210,7 @@ Commands:
   gui          open the desktop app (--tray starts hidden in the tray)
   tray         run the notification icon (Windows)
   proxy        run the per-user split proxy and PAC (Windows split mode)
-  intercept    install or inspect the local TLS interception CA (Linux)
+  intercept    install, remove or inspect the local TLS interception CA (Linux)
   exit         serve a peer exit over DERP or a public listener
   hub          run the hub side of the DERP fallback (hub serve --derp)
   relay-nat    render the hub relay DNAT rules from the exit assignments
@@ -1080,7 +1080,12 @@ func cmdRemove(args []string) error {
 	if err := plat.RequirePrivilege(); err != nil {
 		return err
 	}
-	if err := plat.Remove(); err != nil {
+	err := plat.Remove()
+	// A trusted root must not outlive the uninstall, even a partial one.
+	if cerr := removeInterception(); cerr != nil {
+		err = errors.Join(err, fmt.Errorf("remove the interception CA: %w", cerr))
+	}
+	if err != nil {
 		return err
 	}
 	if runtime.GOOS == "windows" {

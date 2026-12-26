@@ -527,37 +527,56 @@ func (s *Supervisor) loop(ctx context.Context) error {
 			if err := s.plat.EnsureEndpoint(s.derpAddr); err != nil {
 				s.log.Printf("could not keep the hub derp endpoint: %v", err)
 			}
-			if s.probe(8 * time.Second) {
-				failures = 0
-				continue
-			}
-			failures++
-			s.log.Printf("probe %s failed on the hub derp path (%d in a row)", core.AegisTunnelIP, failures)
-			if failures >= 2 {
-				// Re-attach on the next tick: the link may be stale even
-				// though the relay connection looks alive.
-				s.leaveHubDERP("re-attaching")
-				continue
-			}
-			if time.Since(lastTrial) >= core.TrialInterval {
-				lastTrial = time.Now()
-				if s.trialUDPAt(ctx, s.derpAddr) {
-					s.leaveHubDERP("udp is back")
-					state = pathUDP
-					s.setPath("direct")
-					failures = 0
-					s.log.Printf("udp path is back")
-				} else if err := s.enterWebSocket(ctx); err == nil {
-					s.leaveHubDERP("retrying the websocket relay")
-					state = pathWebSocket
-					s.setPath("cloud")
-					failures = 0
-				} else {
-					s.log.Printf("relay retry failed: %v", err)
-				}
-			}
+			state = s.tickHubDERP(ctx, &failures, &lastTrial)
 		}
 	}
+}
+
+// tickHubDERP probes the attached hub link and, every TrialInterval, looks for
+// a better path whether or not the link is healthy: a working relay would
+// otherwise hold the device on the slowest path forever. It returns the path
+// the loop is on afterwards.
+func (s *Supervisor) tickHubDERP(ctx context.Context, failures *int, lastTrial *time.Time) pathState {
+	if s.probe(8 * time.Second) {
+		*failures = 0
+	} else {
+		*failures++
+		s.log.Printf("probe %s failed on the hub derp path (%d in a row)", core.AegisTunnelIP, *failures)
+		if *failures >= 2 {
+			// Re-attach on the next tick: the link may be stale even
+			// though the relay connection looks alive.
+			s.leaveHubDERP("re-attaching")
+			return pathDERP
+		}
+	}
+	if time.Since(*lastTrial) < core.TrialInterval {
+		return pathDERP
+	}
+	*lastTrial = time.Now()
+	if s.trialUDPAt(ctx, s.derpAddr) {
+		s.leaveHubDERP("udp is back")
+		s.setPath("direct")
+		*failures = 0
+		s.log.Printf("udp path is back")
+		return pathUDP
+	}
+	// Binding the relay port proves nothing about the WebSocket behind it, so
+	// the hub has to answer before the working link is given up.
+	err := s.enterWebSocket(ctx)
+	if err == nil && s.probe(8*time.Second) {
+		s.leaveHubDERP("the websocket relay is back")
+		s.setPath("cloud")
+		*failures = 0
+		return pathWebSocket
+	}
+	if err != nil {
+		s.log.Printf("relay retry failed: %v", err)
+	}
+	s.wst.Stop()
+	if err := s.plat.EnsureEndpoint(s.derpAddr); err != nil {
+		s.log.Printf("could not restore the hub derp endpoint: %v", err)
+	}
+	return pathDERP
 }
 
 // dnsLoop keeps the resolver applied on DNS-only machines. It mirrors the

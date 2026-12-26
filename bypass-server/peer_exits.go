@@ -244,6 +244,10 @@ func (s *server) apiPeerExits(w http.ResponseWriter, r *http.Request) {
 // callerDevice resolves the authenticated device itself, which announcements
 // need because they belong to one identity. A credential that does not map to
 // a bound device is not enough to publish an exit.
+//
+// The public key only identifies a device: every circle member can read it from
+// /api/peers. It is accepted for reads, for older installs that hold no
+// credential, and never for a request that changes state.
 func (s *server) callerDevice(r *http.Request) (device, bool) {
 	reg, err := loadDevices(s.devicesPath())
 	if err != nil {
@@ -255,6 +259,9 @@ func (s *server) callerDevice(r *http.Request) (device, bool) {
 				return d, true
 			}
 		}
+		return device{}, false
+	}
+	if r.Method != http.MethodGet {
 		return device{}, false
 	}
 	key := strings.TrimSpace(r.URL.Query().Get("k"))

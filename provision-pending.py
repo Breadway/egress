@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 
 REPO = os.path.dirname(os.path.abspath(__file__))
-API = os.environ.get("BYPASS_API", "https://aegis-1.tail4806cb.ts.net:7221")
+API = os.environ.get("BYPASS_API", "https://aegis.tail4806cb.ts.net:7221")
 UPDATE_MANIFEST = os.environ.get(
     "EGRESS_UPDATE_MANIFEST", "https://dns.breadway.dev/updates/manifest"
 )
