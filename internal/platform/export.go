@@ -2,6 +2,9 @@ package platform
 
 import "os"
 
+// UpdateApplyEnv marks an install started by the Windows update task.
+const UpdateApplyEnv = "EGRESS_UPDATE_APPLY"
+
 // LogPath is where the debug log lives for this platform.
 func LogPath() string { return logPath() }
 

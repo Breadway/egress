@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"egress/internal/core"
+	"egress/internal/split"
 )
 
 // peerPlatform is the runtime peer control both platforms implement.
@@ -559,6 +560,10 @@ func fetchPeers(ctx context.Context, self string) ([]apiPeer, error) {
 		return nil, err
 	}
 	return out.Peers, nil
+}
+
+func init() {
+	split.SignRequest = func(req *http.Request) { applyPeerAuth(req, devicePubkey()) }
 }
 
 // applyPeerAuth authenticates a peer API request. The relay credential is

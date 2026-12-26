@@ -155,20 +155,11 @@ func (s *server) apiReport(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintln(w, "recorded")
 }
 
-// peerEnrolled reports whether pubkey belongs to a download login, i.e. a
-// device this server actually enrolled.
+// peerEnrolled reports whether pubkey belongs to a device this server enrolled.
 func (s *server) peerEnrolled(pubkey string) bool {
 	if pubkey == "" {
 		return false
 	}
-	for _, u := range s.loadUsers() {
-		if u.Peer == pubkey {
-			return true
-		}
-	}
-	// Devices enrolled through /api/enroll live in the device registry, not
-	// users.json. Without this the gate silently rejected every report from a
-	// token-enrolled install, which is now the only install path.
 	s.devicesMu.Lock()
 	reg, err := loadDevices(s.devicesPath())
 	s.devicesMu.Unlock()
@@ -259,15 +250,6 @@ func errorSummary(msg string, limit int) string {
 	return strings.TrimSpace(line[:limit]) + "..."
 }
 
-func reportPill(stored *storedReport) string {
-	if stored == nil {
-		return `<span class="pill">no report</span>`
-	}
-	label, class := effectiveStatus(stored.Report)
-	return fmt.Sprintf(`<span class="pill %s">%s</span><span class="cell-sub">%s</span>`,
-		class, esc(label), esc(timeAgo(stored.Received)))
-}
-
 func timeAgo(ts string) string {
 	t, err := time.Parse(time.RFC3339, ts)
 	if err != nil {
@@ -286,119 +268,11 @@ func timeAgo(ts string) string {
 	}
 }
 
-// adminReports shows one device's latest install report. The reader wants the
-// verdict and the reason first, so the order is status, reason, checks, then
-// the long output folded away.
-func (s *server) adminReports(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
-		return
-	}
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	username := r.URL.Query().Get("user")
-	users := s.loadUsers()
-	u, ok := users[username]
-	if !ok {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-	stored, found := s.loadReport(u.Peer)
-
-	var b strings.Builder
-	fmt.Fprintf(&b, `<div class="admin-head"><h1>%s</h1></div>`, esc(username))
-	b.WriteString(adminSubnav("users"))
-	if !found {
-		b.WriteString(`<div class="table-wrap"><div class="empty"><strong>No reports yet.</strong>
-This device has not reported an install. Older binaries predate reporting.</div></div>`)
-		s.renderNav(w, true, "admin", "Device report", b.String())
-		return
-	}
-
-	rep := stored.Report
-	label, class := effectiveStatus(rep)
-	deviceTime := esc(displayTime(rep.TS))
-	if rep.TS == "" {
-		deviceTime = "unknown device time"
-	}
-
-	b.WriteString(`<div class="card tight"><div class="report-head">`)
-	fmt.Fprintf(&b, `<span class="pill %s">%s</span>`, class, esc(label))
-	if rep.Version != "" {
-		fmt.Fprintf(&b, `<span class="report-meta">build <strong>%s</strong></span>`, esc(rep.Version))
-	}
-	fmt.Fprintf(&b, `<span class="report-meta">%s/%s</span>`, esc(rep.OS), esc(rep.Arch))
-	if rep.IP != "" {
-		fmt.Fprintf(&b, `<span class="report-meta">%s</span>`, esc(rep.IP))
-	}
-	fmt.Fprintf(&b, `<span class="report-meta">reported %s</span>`, esc(displayTime(stored.Received)))
-	b.WriteString(`</div>`)
-	fmt.Fprintf(&b, `<p class="muted" style="margin:.5rem 0 0">Device time %s</p></div>`, deviceTime)
-
-	switch {
-	case rep.Parked:
-		b.WriteString(`<div class="alert info"><strong>Parked, waiting for a fix.</strong>
-Networking was left working. The install stays on disk and checks for a new release every minute, so the next publish lands on its own.</div>`)
-	case rep.Error != "":
-		fmt.Fprintf(&b, `<div class="alert error"><strong>%s</strong></div>`, esc(errorSummary(rep.Error, 240)))
-	case label == "failed":
-		b.WriteString(`<div class="alert error"><strong>Install failed, with no error text reported.</strong></div>`)
-	}
-
-	var names []string
-	for k := range rep.Checks {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	if len(names) > 0 {
-		b.WriteString(`<div class="table-wrap compact"><table><thead><tr><th>Check</th><th>Result</th></tr></thead><tbody>`)
-		for _, k := range names {
-			v := rep.Checks[k]
-			var cell string
-			switch strings.ToLower(strings.TrimSpace(v)) {
-			case "ok", "up":
-				cell = `<span class="pill ok">ok</span>`
-			case "skipped":
-				cell = `<span class="pill skip">skipped</span>`
-			case "":
-				cell = `<span class="muted">not reported</span>`
-			case "down", "failed":
-				cell = `<span class="pill bad">failed</span>`
-			default:
-				cell = `<span class="pill bad">failed</span><span class="cell-sub">` + esc(v) + `</span>`
-			}
-			fmt.Fprintf(&b, `<tr><td><code>%s</code></td><td>%s</td></tr>`, esc(k), cell)
-		}
-		b.WriteString(`</tbody></table></div>`)
-	}
-
-	b.WriteString(reportHistory(stored.History))
-	if rep.Error != "" {
-		fmt.Fprintf(&b, `<div class="card"><h2>Error</h2><pre class="err">%s</pre></div>`, esc(rep.Error))
-	}
-	if rep.Diagnose != "" {
-		fmt.Fprintf(&b, `<details class="card"><summary>Diagnose output</summary><pre>%s</pre></details>`, esc(rep.Diagnose))
-	}
-	if rep.Log != "" {
-		fmt.Fprintf(&b, `<details class="card"><summary>Log tail</summary><pre>%s</pre></details>`, esc(rep.Log))
-	}
-	s.renderNav(w, true, "admin", "Device report", b.String())
-}
-
-// deviceRow is one login joined with its latest report, ordered so the devices
-// that need attention come first.
+// deviceRow is one enrolled person's device joined with its latest report.
 type deviceRow struct {
 	Name   string
-	User   user
 	Stored *storedReport
 	Label  string
-	Class  string
-}
-
-var deviceRank = map[string]int{
-	"failed": 0, "parked": 1, "partial": 2, "disabled": 3, "stale": 4,
-	"no report": 5, "unknown": 6, "functional": 7,
 }
 
 // staleAfter is how long a healthy device may go without reporting before the
@@ -406,39 +280,26 @@ var deviceRank = map[string]int{
 const staleAfter = 72 * time.Hour
 
 func (s *server) deviceRows() []deviceRow {
-	users := s.loadUsers()
-	rows := make([]deviceRow, 0, len(users))
-	for name, u := range users {
-		row := deviceRow{Name: name, User: u, Label: "no report"}
-		if stored, ok := s.loadReport(u.Peer); ok {
+	var rows []deviceRow
+	for _, d := range s.loadFleet().devices {
+		if d.Status != "bound" || roleOf(d) != "person" {
+			continue
+		}
+		row := deviceRow{Name: d.Label, Label: "no report"}
+		if stored, ok := s.loadReport(d.PubKey); ok {
 			row.Stored = stored
-			row.Label, row.Class = effectiveStatus(stored.Report)
-			if row.Label == "functional" {
-				if t, err := time.Parse(time.RFC3339, stored.Received); err == nil &&
-					time.Since(t) > staleAfter {
-					row.Label = "stale"
-					row.Class = "new"
-				}
+			row.Label, _ = effectiveStatus(stored.Report)
+			seen := stored.Received
+			if hb, ok := s.latestHeartbeat(d.PubKey); ok && hb.Last > seen {
+				seen = hb.Last
+			}
+			if row.Label == "functional" && !within(seen, staleAfter) {
+				row.Label = "stale"
 			}
 		}
 		rows = append(rows, row)
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		ri, rj := deviceRank[rows[i].Label], deviceRank[rows[j].Label]
-		if ri != rj {
-			return ri < rj
-		}
-		return rows[i].Name < rows[j].Name
-	})
 	return rows
-}
-
-// problemText is the one line a reader needs next to a device's status.
-func (r deviceRow) problem() string {
-	if r.Label == "stale" && r.Stored != nil {
-		return "no report for " + timeAgo(r.Stored.Received)
-	}
-	return problemText(r.Stored.Report)
 }
 
 func problemText(rep deviceReport) string {
@@ -455,31 +316,6 @@ func problemText(rep deviceReport) string {
 		return "disabled by the user"
 	}
 	return ""
-}
-
-// deviceTable is the compact device list shared by the dashboard and Logins.
-func deviceTable(rows []deviceRow) string {
-	var b strings.Builder
-	b.WriteString(`<div class="table-wrap compact"><table><thead><tr><th>Login</th><th>Status</th><th>Build</th><th>Last report</th><th>Problem</th></tr></thead><tbody>`)
-	for _, row := range rows {
-		build := `<span class="muted">-</span>`
-		when := `<span class="muted">never</span>`
-		problem := "no install report yet"
-		if row.Stored != nil {
-			if row.Stored.Report.Version != "" {
-				build = esc(row.Stored.Report.Version)
-				if latest := latestRelease("windows", "amd64"); latest != "" && row.Stored.Report.Version != latest {
-					build += fmt.Sprintf(`<span class="cell-sub">behind %s</span>`, esc(latest))
-				}
-			}
-			when = esc(timeAgo(row.Stored.Received))
-			problem = row.problem()
-		}
-		fmt.Fprintf(&b, `<tr><td><a href="/admin/reports?user=%s"><code>%s</code></a></td><td>%s</td><td>%s</td><td class="muted">%s</td><td class="problem">%s</td></tr>`,
-			esc(row.Name), esc(row.Name), reportPill(row.Stored), build, when, esc(problem))
-	}
-	b.WriteString(`</tbody></table></div>`)
-	return b.String()
 }
 
 // reportHistory renders the recent reports for the device page.

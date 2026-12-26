@@ -6,13 +6,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
@@ -75,8 +73,8 @@ func (s *server) reissueApplication(app *application) error {
 }
 
 func (s *server) issueApplicationDevice(app *application) error {
-	if _, _, ok := s.genericInstaller(); !ok {
-		return errors.New("no generic Windows installer in the binaries directory")
+	if _, ok := s.genericInstaller(app.OS); !ok {
+		return fmt.Errorf("no shared installer for %s in the binaries directory", osLabel(app.OS, app.Arch))
 	}
 	token, err := newToken()
 	if err != nil {
@@ -113,29 +111,75 @@ func (s *server) issueApplicationDevice(app *application) error {
 	return nil
 }
 
-// genericInstaller is the shared Windows build that every approved applicant
-// downloads. It carries no identity; the device enrolls on first run.
-func (s *server) genericInstaller() (string, string, bool) {
-	if p := strings.TrimSpace(os.Getenv("BYPASS_GENERIC_WINDOWS")); p != "" {
-		if _, err := os.Stat(p); err == nil {
-			return p, filepath.Base(p), true
+// genericInstaller is the shared build that approved applicants for one OS
+// download. It carries no identity; the device enrolls on first run.
+func (s *server) genericInstaller(goos string) (string, bool) {
+	pattern := "egress-windows-amd64-*.exe"
+	switch goos {
+	case "", "windows":
+		if p := strings.TrimSpace(os.Getenv("BYPASS_GENERIC_WINDOWS")); p != "" {
+			_, err := os.Stat(p)
+			return p, err == nil
 		}
-		return "", "", false
+	case "linux":
+		pattern = "egress-linux-amd64-*"
+	default:
+		return "", false
 	}
-	matches, _ := filepath.Glob(filepath.Join(s.state, "binaries", "egress-windows-amd64-*.exe"))
-	if len(matches) == 0 {
-		return "", "", false
-	}
-	sort.Slice(matches, func(i, j int) bool {
-		ai, aerr := os.Stat(matches[i])
-		bi, berr := os.Stat(matches[j])
-		if aerr != nil || berr != nil {
-			return matches[i] > matches[j]
+	matches, _ := filepath.Glob(filepath.Join(s.state, "binaries", pattern))
+	newest, at := "", time.Time{}
+	for _, path := range matches {
+		if info, err := os.Stat(path); err == nil && (newest == "" || info.ModTime().After(at)) {
+			newest, at = path, info.ModTime()
 		}
-		return ai.ModTime().After(bi.ModTime())
-	})
-	return matches[0], filepath.Base(matches[0]), true
+	}
+	return newest, newest != ""
 }
+
+const windowsSetupGuide = `egress setup
+
+1. Unblock the files first. Windows marks anything downloaded from the
+   internet and may refuse to run it with "Access is denied".
+   Open PowerShell in this folder and run:
+     Get-ChildItem | Unblock-File
+2. Right-click egress.exe and choose "Run as administrator".
+   If Windows shows "Windows protected your PC", click More info, then
+   Run anyway.
+3. Leave enroll.txt next to egress.exe. The installer reads it and binds
+   this machine once.
+4. Wait about a minute, then check the tray for the egress icon.
+
+Installer SHA-256, so you can tell a damaged download from a blocked one:
+  %x
+  Check it with: Get-FileHash .\egress.exe -Algorithm SHA256
+
+Token: %s
+Application: %s
+
+The token works once. If this install fails, ask for a new invite.
+`
+
+const linuxSetupGuide = `egress setup
+
+1. Open a terminal in this folder and run:
+     chmod +x egress
+     sudo ./egress install
+2. Leave enroll.txt next to egress. The installer reads it and binds this
+   machine once.
+3. Check it with: sudo egress verify
+
+It needs a 64-bit Intel or AMD machine with systemd. wireguard-tools is
+installed with your package manager if it is missing.
+
+Installer SHA-256, so you can tell a damaged download from a blocked one:
+  %x
+  Check it with: sha256sum egress
+
+Token: %s
+Application: %s
+
+The token works once. If this install fails, ask for a new invite.
+`
 
 // setupArchive serves the installer, the one-time token and instructions as a
 // single download, gated by the application's claim or cookie.
@@ -164,7 +208,7 @@ func (s *server) setupArchive(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the installer is still being prepared", http.StatusConflict)
 		return
 	}
-	exePath, _, ok := s.genericInstaller()
+	exePath, ok := s.genericInstaller(app.OS)
 	if !ok {
 		http.Error(w, "no installer is available right now", http.StatusServiceUnavailable)
 		return
@@ -176,46 +220,31 @@ func (s *server) setupArchive(w http.ResponseWriter, r *http.Request) {
 	}
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	add := func(name string, data []byte) error {
-		f, err := zw.Create(name)
+	add := func(name string, mode os.FileMode, data []byte) error {
+		header := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		header.SetMode(mode)
+		f, err := zw.CreateHeader(header)
 		if err != nil {
 			return err
 		}
 		_, err = f.Write(data)
 		return err
 	}
-	if err := add("egress.exe", exe); err != nil {
+	exeName, guide := "egress.exe", windowsSetupGuide
+	if app.OS == "linux" {
+		exeName, guide = "egress", linuxSetupGuide
+	}
+	if err := add(exeName, 0755, exe); err != nil {
 		http.Error(w, "could not build the archive", http.StatusInternalServerError)
 		return
 	}
-	if err := add("enroll.txt", []byte(app.EnrollToken+"\n")); err != nil {
+	if err := add("enroll.txt", 0600, []byte(app.EnrollToken+"\n")); err != nil {
 		http.Error(w, "could not build the archive", http.StatusInternalServerError)
 		return
 	}
 	sum := sha256.Sum256(exe)
-	instructions := fmt.Sprintf(`egress setup
-
-1. Unblock the files first. Windows marks anything downloaded from the
-   internet and may refuse to run it with "Access is denied".
-   Open PowerShell in this folder and run:
-     Get-ChildItem | Unblock-File
-2. Right-click egress.exe and choose "Run as administrator".
-   If Windows shows "Windows protected your PC", click More info, then
-   Run anyway.
-3. Leave enroll.txt next to egress.exe. The installer reads it and binds
-   this machine once.
-4. Wait about a minute, then check the tray for the egress icon.
-
-Installer SHA-256, so you can tell a damaged download from a blocked one:
-  %x
-  Check it with: Get-FileHash .\egress.exe -Algorithm SHA256
-
-Token: %s
-Application: %s
-
-The token works once. If this install fails, ask for a new invite.
-`, sum, app.EnrollToken, app.Name)
-	if err := add("README.txt", []byte(instructions)); err != nil {
+	instructions := fmt.Sprintf(guide, sum, app.EnrollToken, app.Name)
+	if err := add("README.txt", 0644, []byte(instructions)); err != nil {
 		http.Error(w, "could not build the archive", http.StatusInternalServerError)
 		return
 	}

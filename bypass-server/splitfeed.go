@@ -296,6 +296,9 @@ func (s *server) apiBlockedReport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.feedAllowed(w, r) {
+		return
+	}
 	if !s.allow(s.splits, clientIP(r), splitRateMax, splitRateWindow) {
 		http.Error(w, "too many reports; try again later", http.StatusTooManyRequests)
 		return
@@ -453,11 +456,30 @@ func hubRelayKey() string {
 	return strings.TrimSpace(string(data))
 }
 
+// feedAllowed gates the split feed. It names the exits and the sites people
+// reach through them, so it is for enrolled devices only. Clients before
+// 0.5.21 do not identify themselves; BYPASS_FEED_AUTH_FROM (YYYY-MM-DD) is the
+// day they stop being served. Without it anonymous callers are refused.
+func (s *server) feedAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if _, _, ok := s.callerIdentity(r); ok {
+		return true
+	}
+	if from, err := time.Parse("2006-01-02", os.Getenv("BYPASS_FEED_AUTH_FROM")); err == nil && time.Now().Before(from) {
+		return true
+	}
+	w.Header().Set("WWW-Authenticate", `Basic realm="egress"`)
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
+	return false
+}
+
 // apiSeed returns the merged table for one network, including the protocol
 // picture and the domains this device should re-check or verify.
 func (s *server) apiSeed(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.feedAllowed(w, r) {
 		return
 	}
 	raw := strings.TrimSpace(r.URL.Query().Get("n"))

@@ -133,6 +133,10 @@ type feedSnapshot struct {
 // splitReporter batches newly blocked domains and shares the merged feed.
 // Reporting is limited to domains this device classified as blocked; no
 // requests, timestamps or browsing history leave the machine.
+// SignRequest adds this device's credential to a feed request. The egress
+// package supplies it, because it owns where the credential lives.
+var SignRequest = func(*http.Request) {}
+
 type splitReporter struct {
 	mu           sync.Mutex
 	feedMu       sync.Mutex
@@ -515,6 +519,7 @@ func (r *splitReporter) flushBucket(ctx context.Context, gen uint64) error {
 	if !r.canShare() {
 		return nil
 	}
+	SignRequest(req)
 	resp, err := r.client.Do(req)
 	if err != nil {
 		log.Printf("split: report failed, keeping %d queued: %v", len(batch), err)
@@ -575,6 +580,7 @@ func (r *splitReporter) fetchFeed(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	SignRequest(req)
 	resp, err := r.client.Do(req)
 	if err != nil {
 		log.Printf("split: feed fetch failed: %v", err)
@@ -838,6 +844,7 @@ func (r *splitReporter) ReportObservationFor(ctx context.Context, gen uint64, ne
 	if !r.canShare() {
 		return
 	}
+	SignRequest(req)
 	resp, err := r.client.Do(req)
 	if err != nil {
 		log.Printf("split: final observation failed: %v", err)

@@ -500,7 +500,7 @@ func (windowsPlatform) StartService() error {
 			_ = logx.RunLogged("schtasks", "/change", "/tn", winTaskName, "/disable")
 		}()
 	}
-	_ = logx.RunLogged("schtasks", "/end", "/tn", winTaskName)
+	endSupervisor()
 	// /end returns before the process exits: the task reports Ready while the
 	// old supervisor still holds the DNS port. Starting the new one then
 	// fails to bind and exits, which is how an update left the device with no
@@ -514,7 +514,7 @@ func (windowsPlatform) StartService() error {
 		} else if waitListener(core.DoHListenAddr, 20*time.Second) {
 			return nil
 		}
-		_ = logx.RunLogged("schtasks", "/end", "/tn", winTaskName)
+		endSupervisor()
 		waitListenerGone(core.DoHListenAddr, 5*time.Second)
 		time.Sleep(500 * time.Millisecond)
 	}
@@ -524,8 +524,19 @@ func (windowsPlatform) StartService() error {
 	return errors.New("the supervisor task started but nothing is listening on " + core.DoHListenAddr)
 }
 
-func (windowsPlatform) StopService() error {
+// endSupervisor ends the boot task and any supervisor it leaves behind. The
+// task runs a batch launcher, and ending it can stop only the launcher. The
+// surviving supervisor then keeps the DNS port, so the next one cannot bind
+// and an update looks like a failed install.
+func endSupervisor() {
 	_ = logx.RunLogged("schtasks", "/end", "/tn", winTaskName)
+	_, _ = powershell(`Get-CimInstance Win32_Process -Filter "Name='egress.exe'" -ErrorAction SilentlyContinue | ` +
+		`Where-Object { $_.CommandLine -match '\ssupervise(\s|$)' } | ` +
+		`ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`)
+}
+
+func (windowsPlatform) StopService() error {
+	endSupervisor()
 	waitListenerGone(core.DoHListenAddr, 20*time.Second)
 	// The task may leave its wstunnel child behind, and a running image
 	// cannot be replaced during reinstall.
@@ -604,8 +615,7 @@ func (p windowsPlatform) Enable() error {
 	if err := logx.RunLogged("schtasks", "/change", "/tn", winTaskName, "/enable"); err != nil {
 		return err
 	}
-	_ = logx.RunLogged("schtasks", "/end", "/tn", winTaskName)
-	if err := logx.RunLogged("schtasks", "/run", "/tn", winTaskName); err != nil {
+	if err := p.StartService(); err != nil {
 		return err
 	}
 	// The boot task starts once, so a supervisor that exits later is not
@@ -812,7 +822,7 @@ func ensureDefenderExclusions(wstunnelPath string) {
 	}
 	script := "$ErrorActionPreference='SilentlyContinue'; " +
 		"foreach ($p in @(" + strings.Join(quoted, ",") + ")) { " +
-		"if (-not (Get-MpPreference).ExclusionPath -contains $p) { Add-MpPreference -ExclusionPath $p } }"
+		"if ((Get-MpPreference).ExclusionPath -notcontains $p) { Add-MpPreference -ExclusionPath $p } }"
 	if _, err := powershell(script); err != nil {
 		logx.Debugf("defender exclusion not applied: %v", err)
 		return
@@ -1141,9 +1151,16 @@ func (p windowsPlatform) PrepareInstall() error {
 	var notes []string
 
 	// 1. Nothing may be running from the directory we are about to touch.
-	for _, task := range []string{winTaskName, "egress-update-check", "egress-update-apply", "egress-split-user"} {
+	tasks := []string{"egress-update-check", "egress-split-user"}
+	if os.Getenv(UpdateApplyEnv) == "" {
+		// An update runs this install from inside that task. Ending it here
+		// killed the updater half way through replacing the old build.
+		tasks = append(tasks, "egress-update-apply")
+	}
+	for _, task := range tasks {
 		_ = logx.RunLogged("schtasks", "/end", "/tn", task)
 	}
+	endSupervisor()
 	StopUserProxy()
 	stopWstunnel()
 	for _, svc := range []string{"WireGuardTunnel$wg0", "WireGuardTunnel$wg0ws"} {

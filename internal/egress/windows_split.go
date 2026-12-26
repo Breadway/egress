@@ -60,10 +60,12 @@ func configureWindowsSplit() (err error) {
 			return nil
 		}
 		if err := runSplitUserTask(console, exe); err != nil {
-			return fmt.Errorf("apply the per-user half for %s: %w", console, err)
+			// Only the tray is missing. Blocked sites are carried by the
+			// supervisor, so this must not park a working install.
+			appLogger().Printf("split: the tray was not set up for %s: %v", console, err)
 		}
 	} else if err := applyUserTray(exe); err != nil {
-		return err
+		appLogger().Printf("split: the tray was not set up: %v", err)
 	}
 
 	return nil

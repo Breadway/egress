@@ -16,6 +16,7 @@ import (
 
 var (
 	archRe = regexp.MustCompile(`^[a-z0-9]+$`)
+	idRe   = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	shaRe  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
@@ -66,8 +67,13 @@ func (s *server) serveManifest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad os or arch", http.StatusBadRequest)
 		return
 	}
-	path := filepath.Join(s.dir, "manifests", goos+"-"+goarch+".json")
-	data, err := os.ReadFile(path)
+	name := goos + "-" + goarch + ".json"
+	data, err := os.ReadFile(filepath.Join(s.dir, "manifests", name))
+	if s.canary(r.URL.Query().Get("device")) {
+		if early, cerr := os.ReadFile(filepath.Join(s.dir, "manifests", "canary", name)); cerr == nil {
+			data, err = early, nil
+		}
+	}
 	if err != nil {
 		http.Error(w, "no release for this target", http.StatusNotFound)
 		return
@@ -75,6 +81,24 @@ func (s *server) serveManifest(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(data)
+}
+
+// canary reports whether a device gets releases before everyone else. The
+// file holds one device id per line, with an optional comment after it.
+func (s *server) canary(id string) bool {
+	if !idRe.MatchString(id) {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(s.dir, "canary.txt"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *server) serveBlob(w http.ResponseWriter, sum string) {

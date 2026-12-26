@@ -7,12 +7,12 @@
 #   ./deploy/install-exit.sh
 #   ./deploy/add-exit.sh --id hestia --host hestia
 #
-# Idempotent. Environment: AEGIS_HOST (default aegis), AEGIS_DEV (default wg0).
+# Idempotent. Environment: AEGIS_HOST (default charon), AEGIS_DEV (default wg0).
 
 set -euo pipefail
 umask 077
 
-AEGIS_HOST="${AEGIS_HOST:-aegis}"
+AEGIS_HOST="${AEGIS_HOST:-charon}"
 AEGIS_DEV="${AEGIS_DEV:-wg0}"
 REGISTRY="${REGISTRY:-/var/lib/bypass/exits.json}"
 

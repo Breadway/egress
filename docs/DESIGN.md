@@ -127,10 +127,9 @@ The SSID allowlist is enforced by the Windows per-user proxy only. Other
 platforms record the list and print a note; the Linux supervisor does not gate
 on it yet.
 
-Relay credentials are per device. `new-device.sh` creates a user:password pair
-on the relay and embeds it in that device's build, and `remove-device.sh`
-removes the pair along with the peer, so revoking a device stops its relay
-access immediately.
+Relay credentials are per device. Enrollment issues a user:password pair and
+revoking the device removes it along with the peer, so relay access stops
+immediately.
 
 No external downloads at install time. The DoH client, the local DNS server, the
 fallback supervisor and the key handling are all in the binary. Delivery builds
@@ -157,11 +156,6 @@ without embedded assets falls back to the pinned GitHub download.
 | `assets_other.go` | keep the shared installer source portable on other builds |
 | `embedded.go` | shared checksum-checked extraction of embedded dependencies |
 | `debug.go` | `--debug` tracing, log file, `diagnose` output |
-| `new-device.sh` | one-shot enrollment and Windows build for a new device |
-| `remove-device.sh` | registry-driven peer revocation and local credential cleanup |
-| `publish-device.sh` | upload a device binary and register a bcrypt download login |
-| `provision-pending.py` | pull approved applications and run new-device + publish |
-| `deploy/bypass-provisioner.service` | systemd unit for the pull-based provisioner |
 | `bypass-server/` | apply queue, self-set passwords, bcrypt downloads, session admin UI (Aegis loopback :7220; admin via Tailscale Serve :7221) |
 
 ## DNS
@@ -356,40 +350,19 @@ failed, or unknown with a per-device details page.
 
 ## Enrollment
 
-The tool cannot enroll itself. Aegis must already list the client's public key
-as a peer with a unique `/32`, and the tool prints the public key so it can be
-added before first use. `10.88.0.2` is hermes; every other device needs its own
-address (the default is `10.88.0.4`).
+A device enrolls with a one-time invite. It generates its own key, sends the
+public half and the invite to `/api/enroll`, and receives a tunnel address and a
+relay credential. The private key never leaves it. `10.88.0.2` is hermes.
 
-`new-device.sh` automates the whole step from a machine with SSH and
-passwordless sudo to Aegis: it reads the live peers and `wg0.conf`, picks the
-lowest free `/32`, generates and saves the key, appends the peer and applies it
-with `wg set`, then runs `build.sh --quiet`. The private key is written to
-`~/.keys` and never printed. Each successful device is recorded in the local,
-mode-0600 TSV registry `~/.keys/egress-peers.tsv`. `remove-device.sh
---name <label>` uses that record to back up Aegis's config, remove precisely
-the generated peer block and live peer, then remove the record and the local
-key/binary. `remove-device.sh --list` is the peer inventory.
-`publish-device.sh --name <label>` uploads the built binary to Aegis and
-registers a username + generated password for it at
-`https://bypass.breadway.dev/download`, so the file itself never has to be
-sent. With `--application <id>` it also links the applicant's status page to
-the new login, so the applicant finds the issued login, password, and a one-click
-download link there instead of receiving credentials second-hand. Applications from `/apply` (name + why, no contact info) queue
-on Aegis for review in the session-based admin UI. The admin UI is tailnet-only
-through Tailscale Serve on :7221; the public host returns 404 for `/admin*`.
+Applications from `/apply` (name, reason, Windows or Linux, no contact info) are
+reviewed in the session-based admin UI, which is tailnet-only through Tailscale
+Serve on :7221. Approving one issues the invite; the applicant's status link then
+serves the shared installer for their system with the invite beside it.
 
-Applications record the requested OS (Windows or Linux). Approving one issues an
-enrollment invite. Only a reviewed application with no invite is queued for
-`provision-pending.py` on hermes. The provisioner pulls the tailnet-only
-admin API (`/admin/api/pending`, `/admin/api/claim`, `/admin/api/release`),
-claims one application, runs `new-device.sh --os <os>` and
-`publish-device.sh --application <id> --os <os>`, and repeats. Claims
-expire after 15 minutes so a crashed provisioner does not strand a job. A
-failed job is parked with an error in the admin UI and retried only when the
-admin presses Retry. Aegis never initiates into the home network; hermes is
-the only side that connects out. See `bypass-server/` and
-`deploy/bypass-provisioner.service`.
+The split feed (`/api/seed`, `/api/blocked-report`) names the exits and the sites
+reached through them, so it needs a device credential, or the device's public
+key for installs that hold no credential. `BYPASS_FEED_AUTH_FROM` on the server
+is the day clients that do neither stop being served.
 
 ## Platform notes
 

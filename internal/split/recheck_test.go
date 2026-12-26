@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -48,6 +49,9 @@ func TestRecheckDemotesOnlyAProvenDirectPath(t *testing.T) {
 }
 
 func TestRemoveInterceptionCADeletesTheKey(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the anchor directories are Linux only")
+	}
 	anchors := t.TempDir()
 	old := linuxAnchorDirs
 	linuxAnchorDirs = []string{anchors}

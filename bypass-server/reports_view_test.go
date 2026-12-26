@@ -79,9 +79,8 @@ func TestAdminPagesRender(t *testing.T) {
 	cookie := base64.RawURLEncoding.EncodeToString([]byte(nonce + "|" + exp + "|" + sessionMAC(s.token, nonce, exp)))
 
 	pages := map[string]func(http.ResponseWriter, *http.Request){
-		"/admin":                    s.adminDash,
-		"/admin/users":              s.adminUsers,
-		"/admin/reports?user=auser": s.adminReports,
+		"/admin":         s.adminDash,
+		"/admin/devices": s.adminDevices,
 	}
 	for path, h := range pages {
 		r := httptest.NewRequest(http.MethodGet, path, nil)
@@ -95,8 +94,8 @@ func TestAdminPagesRender(t *testing.T) {
 		if !strings.Contains(body, "auser") {
 			t.Errorf("%s does not name the device", path)
 		}
-		if path == "/admin/reports?user=auser" && !strings.Contains(body, "functional") {
-			t.Errorf("report page lost the status pill")
+		if !strings.Contains(body, "functional") && path == "/admin" {
+			t.Errorf("overview lost the status pill")
 		}
 	}
 }

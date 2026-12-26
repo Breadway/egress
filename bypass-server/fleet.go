@@ -4,31 +4,26 @@ import (
 	"fmt"
 )
 
-// fleet joins the three registries so every admin page answers from the same
-// data: an application points at a device, a device may have a login from the
-// pre-token era, and a report is keyed by the device's public key.
+// fleet joins the registries so every admin page answers from the same
+// data: an application points at a device, and a report is keyed by the
+// device's public key.
 //
 // Before this, each page read its own registry and drew its own conclusions,
-// which is how an application could say "installed" while the Logins page said
-// "no report" for the machine that installed it.
+// which is how two pages could disagree about the same machine.
 type fleet struct {
-	apps       []application
-	devices    []device
-	users      map[string]user
-	devByID    map[string]device
-	devByPub   map[string]device
-	appByDev   map[string]application
-	loginByPub map[string]string
+	apps     []application
+	devices  []device
+	devByID  map[string]device
+	devByPub map[string]device
+	appByDev map[string]application
 }
 
 func (s *server) loadFleet() *fleet {
 	f := &fleet{
-		apps:       s.loadApplications(),
-		users:      s.loadUsers(),
-		devByID:    map[string]device{},
-		devByPub:   map[string]device{},
-		appByDev:   map[string]application{},
-		loginByPub: map[string]string{},
+		apps:     s.loadApplications(),
+		devByID:  map[string]device{},
+		devByPub: map[string]device{},
+		appByDev: map[string]application{},
 	}
 	s.devicesMu.Lock()
 	reg, _ := loadDevices(s.devicesPath())
@@ -43,11 +38,6 @@ func (s *server) loadFleet() *fleet {
 	for _, a := range f.apps {
 		if a.DeviceID != "" {
 			f.appByDev[a.DeviceID] = a
-		}
-	}
-	for name, u := range f.users {
-		if u.Peer != "" {
-			f.loginByPub[u.Peer] = name
 		}
 	}
 	return f
@@ -80,13 +70,6 @@ func (f *fleet) appDevice(a application) (device, bool) {
 func (f *fleet) deviceApp(d device) (application, bool) {
 	a, ok := f.appByDev[d.ID]
 	return a, ok
-}
-
-// deviceLogin returns the legacy login whose installer carried this device's
-// key, if one exists.
-func (f *fleet) deviceLogin(d device) (string, bool) {
-	name, ok := f.loginByPub[d.PubKey]
-	return name, ok
 }
 
 // fleetCounts are the numbers every page shows, computed once from the join.

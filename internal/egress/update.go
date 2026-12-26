@@ -198,6 +198,10 @@ func doUpdateRequest(req *http.Request, timeout time.Duration) (*http.Response, 
 func fetchUpdateManifest(ctx context.Context, base string, pub ed25519.PublicKey) (update.Manifest, error) {
 	var m update.Manifest
 	url := strings.TrimRight(base, "/") + "/manifest?os=" + runtime.GOOS + "&arch=" + runtime.GOARCH
+	if id, err := loadDeviceIdentity(); err == nil && id.Pubkey != "" {
+		// Lets the service offer a new release to chosen devices first.
+		url += "&device=" + updateDeviceID(id.Pubkey)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return m, err
@@ -217,6 +221,12 @@ func fetchUpdateManifest(ctx context.Context, base string, pub ed25519.PublicKey
 		return m, err
 	}
 	return m, nil
+}
+
+// updateDeviceID names a device to the update service without its key.
+func updateDeviceID(pubkey string) string {
+	sum := sha256.Sum256([]byte("egress-update:" + pubkey))
+	return hex.EncodeToString(sum[:])[:32]
 }
 
 func applyUpdate(base string, m update.Manifest, pub ed25519.PublicKey) (bool, error) {

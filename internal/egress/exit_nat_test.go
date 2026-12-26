@@ -7,7 +7,7 @@ import (
 )
 
 func TestExitNATBlocksPrivateDestinationsFirst(t *testing.T) {
-	var chain []string
+	var chain, input []string
 	run := func(name string, args ...string) error {
 		line := strings.Join(args, " ")
 		switch {
@@ -15,11 +15,16 @@ func TestExitNATBlocksPrivateDestinationsFirst(t *testing.T) {
 			return errors.New("no such rule")
 		case strings.HasPrefix(line, "-I FORWARD 1 "):
 			chain = append([]string{strings.TrimPrefix(line, "-I FORWARD 1 ")}, chain...)
+		case strings.HasPrefix(line, "-I INPUT 1 "):
+			input = append([]string{strings.TrimPrefix(line, "-I INPUT 1 ")}, input...)
 		}
 		return nil
 	}
 	if err := ensureExitNATWith(run, "wg0", "eth0"); err != nil {
 		t.Fatal(err)
+	}
+	if len(input) != 3 || !strings.HasSuffix(input[2], "DROP") {
+		t.Fatalf("the host is not protected:\n%s", strings.Join(input, "\n"))
 	}
 	if len(chain) != len(exitBlockedRanges)+1 || !strings.HasSuffix(chain[len(chain)-1], "ACCEPT") {
 		t.Fatalf("the accept rule must come last:\n%s", strings.Join(chain, "\n"))

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,13 +19,13 @@ func reportTestServer(t *testing.T, peers ...string) *server {
 			t.Fatal(err)
 		}
 	}
-	users := map[string]user{}
+	reg := deviceRegistry{Version: 1}
 	for i, peer := range peers {
-		name := string(rune('a'+i)) + "user"
-		users[name] = user{Hash: "x", Binary: "b", Label: "l", Peer: peer, Created: "t"}
+		reg.Devices = append(reg.Devices, device{
+			ID: "d-0000000" + strconv.Itoa(i), Status: "bound", Created: "t", PubKey: peer,
+		})
 	}
-	data, _ := json.Marshal(users)
-	if err := os.WriteFile(filepath.Join(state, "users.json"), data, 0600); err != nil {
+	if err := saveDevices(filepath.Join(state, "devices.json"), reg); err != nil {
 		t.Fatal(err)
 	}
 	return &server{

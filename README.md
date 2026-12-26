@@ -27,78 +27,19 @@ public key as a peer with a unique `/32` (the default tunnel address is
 `10.88.0.4`; hermes is `10.88.0.2`). The helper below does the enrollment and
 build together; the manual path follows it.
 
-### Provision a new device in one command
+### Add a device
 
-If this machine can SSH to Aegis and has passwordless sudo there, the helper
-does the whole provisioning step:
+New devices enroll themselves with a one-time invite; nobody builds or sends a
+key. Someone applies at `https://bypass.breadway.dev/apply` and gets a secret
+status link. Approve the application in the admin UI and that link serves a zip
+with the shared installer for their system (Windows or Linux) and the invite.
+For your own devices, create an invite on the Devices page and run
+`egress install --enroll-token <token>`.
 
-```sh
-cd ~/Projects/Apps/egress
-./new-device.sh --name sam
-```
-
-It checks the live `wg0` peers and `wg0.conf`, picks the lowest free address in
-the tunnel subnet, generates a key, saves the private half to
-`~/.keys/egress-sam-<ip>.key` mode 0600, appends the peer to
-`/etc/wireguard/wg0.conf`, applies it with `wg set`, and builds
-`dist/egress-sam-<ip>.exe` with the fallback and WireGuard installer
-embedded. The private key is never printed. Successful
-devices are recorded in the private local registry
-`~/.keys/egress-peers.tsv`, keyed by the label.
-
-Useful options:
-
-```sh
-./new-device.sh --dry-run --name sam   # show the address it would pick, change nothing
-./new-device.sh --ip 10.88.0.7         # force an address
-./new-device.sh --name sam --os linux  # build a Linux binary instead
-./new-device.sh --name sam --os both   # build both Windows and Linux binaries
-AEGIS_HOST=ubuntu@host ./new-device.sh # different SSH target
-```
-
-A Linux binary is the same single file: the `wstunnel` fallback client is
-embedded, so the target needs no GitHub access. It still needs
-`wireguard-tools` from its package manager plus root and systemd.
-
-The script needs `ssh`, `wg` and `go` locally, and prints the binary path, its
-SHA-256, the Aegis backup path, and the exact steps for the Windows laptop.
-
-List and revoke registered devices by label:
-
-```sh
-./remove-device.sh --list
-./remove-device.sh --name sam
-```
-
-The removal command backs up Aegis's `wg0.conf`, removes precisely the peer
-block that `new-device.sh` added, removes the live peer, deletes the registry
-entry, and deletes the local key and generated binary. Use `--keep-files` to
-revoke network access while retaining the local files for a rollback.
-
-### Let the owner download the installer themselves
-
-Instead of sending the 20 MB binary, publish it to
-`https://bypass.breadway.dev/download` behind a username and password:
-
-```sh
-./publish-device.sh --name sam
-./publish-device.sh --name sam --os linux
-./publish-device.sh --name sam --user sam-laptop --password '...'
-```
-
-With no `--password`, one is generated and printed once. The password is
-stored on Aegis as bcrypt plus a recoverable copy (0600, service account
-only) so the applicant's status page can show it and offer a one-click
-download link. Anyone holding the status link already has full access to
-that account. The admin Logins table shows each password; Reset issues a
-new one.
-
-Strangers go through the site instead: `/apply` takes a name, why they
-need access, and Windows or Linux (no contact info), and hands back a secret
-status link to bookmark. Review applications and link download logins in the web admin UI at
-`https://aegis-1.tail4806cb.ts.net:7221/admin` (session login; credentials in
-`/etc/bypass/env` on Aegis). It is served by Tailscale Serve on the tailnet
-only; `bypass.breadway.dev/admin*` returns 404 from the public internet.
+The admin UI is at `https://aegis.tail4806cb.ts.net:7221/admin` (session login;
+credentials in `/etc/bypass/env` on Charon). It is served on the tailnet only;
+`bypass.breadway.dev/admin*` returns 404 from the public internet. Revoke a
+device there and its tunnel and relay access both stop.
 
 The desktop app has an Admin section for the daily work: Overview,
 Applications and Devices. It uses a Bearer-token JSON API on the same
@@ -108,28 +49,17 @@ addresses (`10.88.0.0/24`); every other public `/admin` request still returns
 404, and the web admin remains the fallback for pages the app does not cover
 yet.
 
-Approving an application issues a one-time enrollment invite, and the status
-link serves the shared installer with it. Only a reviewed application with no
-invite is queued for a per-device build. A pull-based provisioner on hermes
-picks it up, runs `new-device.sh --os <selected>`, uploads with
-`publish-device.sh --os <selected>`, and links the login. It usually completes
-in under a minute. The applicant's status link then shows the issued login
-and a one-click download button. Aegis never initiates into the home network.
-
-The provisioner is `provision-pending.py`, installed as a system service:
+### Release an update
 
 ```sh
-sudo install -m 0644 deploy/bypass-provisioner.service /etc/systemd/system/
-sudo systemctl enable --now bypass-provisioner
-journalctl -u bypass-provisioner -f
+./deploy/release.sh --version 0.5.21         # tag, build, sign, send to canaries
+./deploy/promote-update.sh --version 0.5.21  # everyone, once a canary reports it
 ```
 
-If provisioning fails, the application shows an error in the admin UI and
-stops retrying. Fix the cause, then press Retry. The manual path still works:
-`new-device.sh --name <label>`, then
-`publish-device.sh --name <label> --application <id>`.
+Canary devices are listed by id in `/var/lib/egress-updates/canary.txt` on
+Charon. Every other device keeps getting the last promoted release.
 
-Server source is in `bypass-server/` (stdlib plus x/crypto), running on Aegis
+Server source is in `bypass-server/` (stdlib plus x/crypto), running on Charon
 as the `bypass` user behind Caddy.
 
 ### Build a self-contained binary
@@ -259,8 +189,7 @@ Install flags:
 
 `disable`, `enable`, `remove` and `uninstall` also accept `--debug`.
 
-Delivery builds made with `build.sh --debug-build` (or `new-device.sh
---debug-build`) log by default, so a first run on someone else's machine
+Delivery builds made with `build.sh --debug-build` log by default, so a first run on someone else's machine
 always leaves a log file behind.
 
 The key resolution order is: `--key`, `--key-file`, the key compiled in at build
@@ -500,11 +429,6 @@ root holds the build scripts, the entry point and the subprojects.
 | `internal/egress/debug.go` | `--debug` tracing, log file, diagnose helpers |
 | `internal/egress/doh_test.go` | key vector, key/config validation, live UDP and TCP DoH tests |
 | `build.sh` / `build.ps1` | link a key into the binary and check it landed |
-| `new-device.sh` | pick a free peer address, generate and enroll a key, then build |
-| `remove-device.sh` | list registered peers or revoke one by label |
-| `publish-device.sh` | upload a device binary to Aegis and register a download login |
-| `provision-pending.py` | poll approved applications and provision them automatically |
-| `deploy/bypass-provisioner.service` | systemd unit for the provisioner |
 | `bypass-server/` | enrollment applications + password-gated downloads (Aegis, Caddy) |
 | `dnscloak/` | answer Microsoft names with the relay IP (Aegis, doh-proxy to dnsproxy) |
 | `gui/` | user desktop app (Tauri 2 + SvelteKit); see `gui/README.md` |
@@ -523,5 +447,4 @@ endpoint. `go test -short ./...` skips the live checks.
   switches between Wi-Fi and Ethernet the supervisor re-applies DNS on the new
   default route, but the old adapter keeps its setting until reboot.
 - `10.88.0.2` is hermes. Do not reuse it for another device.
-- `10.88.0.1` is Aegis and `10.88.0.254` is the Microsoft relay; `new-device.sh`
-  never allocates either.
+- `10.88.0.1` is Aegis and `10.88.0.254` is the Microsoft relay.

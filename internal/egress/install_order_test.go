@@ -2,6 +2,7 @@ package egress
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -74,6 +75,9 @@ func (f *installFake) InstallWstunnel() (string, error) { return "", nil }
 // the running supervisor is touched: with DNS pointed at the listener,
 // stopping first would kill all name resolution for a typo.
 func TestInstallRefusesBeforeStopping(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows installs take no key; deploy/test-windows-update.ps1 covers them")
+	}
 	t.Setenv("EGRESS_SPOOL_DIR", t.TempDir())
 	cases := []struct {
 		name string

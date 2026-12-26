@@ -87,9 +87,6 @@ func (s *server) adminApplicationDetail(w http.ResponseWriter, r *http.Request) 
 		)
 		b.WriteString(inst)
 	}
-	if app.LinkedUser != "" {
-		b.WriteString(detailList("Linked login", `<code>`+esc(app.LinkedUser)+`</code>`))
-	}
 	if app.ProvisionError != "" {
 		fmt.Fprintf(&b, `<div class="alert error">%s</div>`, esc(app.ProvisionError))
 	}
@@ -222,49 +219,6 @@ func (s *server) adminRelayDetail(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&b, `<form method="post" action="/admin/relay" onsubmit="return confirm('Revoke relay access for this device?')"><input type="hidden" name="csrf" value="%s"><input type="hidden" name="user" value="%s"><input type="hidden" name="action" value="revoke"><button class="btn danger" type="submit">Revoke</button></form>`, s.csrfToken(r), esc(user))
 	b.WriteString(`</div></div>`)
 	s.renderNav(w, true, "relay", user, b.String())
-}
-
-func (s *server) adminUserDetail(w http.ResponseWriter, r *http.Request) {
-	if !s.requireAdmin(w, r) {
-		return
-	}
-	name, ok := pathID(r.URL.Path, "/admin/users/")
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	s.usersMu.Lock()
-	users := s.loadUsers()
-	u, found := users[name]
-	s.usersMu.Unlock()
-	if !found {
-		http.NotFound(w, r)
-		return
-	}
-	password := `<span class="muted">hash only</span>`
-	if u.Password != "" {
-		password = `<input id="login-pass" type="password" value="` + esc(u.Password) + `" readonly style="max-width:22rem"> <button type="button" class="btn ghost small" data-reveal="login-pass">Show</button>`
-	}
-	var b strings.Builder
-	b.WriteString(backLink("/admin/users", "Logins"))
-	b.WriteString(`<div class="admin-head"><h1>` + esc(name) + `</h1></div>`)
-	b.WriteString(adminSubnav("users"))
-	b.WriteString(detailList(
-		"Login", `<code>`+esc(name)+`</code>`,
-		"Label", esc(u.Label),
-		"Installer", esc(u.Binary),
-		"Platform", esc(u.OS+"/"+u.Arch),
-		"Peer", esc(u.Peer),
-		"Downloads", fmt.Sprintf("%d", u.Downloads),
-		"Last download", esc(displayTime(u.LastDownload)),
-		"Created", esc(displayTime(u.Created)),
-		"Password", password,
-	))
-	b.WriteString(`<div class="card"><h2>Actions</h2><div class="row-actions">`)
-	fmt.Fprintf(&b, `<form method="post" action="/admin/users"><input type="hidden" name="csrf" value="%s"><input type="hidden" name="username" value="%s"><input type="hidden" name="action" value="reset"><button class="btn" type="submit">Reset password</button></form>`, s.csrfToken(r), esc(name))
-	fmt.Fprintf(&b, `<form method="post" action="/admin/users" onsubmit="return confirm('Revoke this login, delete the installer, and remove the WireGuard peer?')"><input type="hidden" name="csrf" value="%s"><input type="hidden" name="username" value="%s"><input type="hidden" name="action" value="revoke"><button class="btn danger" type="submit">Revoke</button></form>`, s.csrfToken(r), esc(name))
-	b.WriteString(`</div></div>`)
-	s.renderNav(w, true, "users", name, b.String())
 }
 
 // serveDeviceSupport streams the newest uploaded bundle for one device.
