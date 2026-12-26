@@ -524,10 +524,10 @@ func (windowsPlatform) StartService() error {
 	return errors.New("the supervisor task started but nothing is listening on " + core.DoHListenAddr)
 }
 
-// endSupervisor ends the boot task and any supervisor it leaves behind. The
-// task runs a batch launcher, and ending it can stop only the launcher. The
-// surviving supervisor then keeps the DNS port, so the next one cannot bind
-// and an update looks like a failed install.
+// endSupervisor ends the boot task and any supervisor that outlives it. The
+// task runs a batch launcher, so the supervisor is a child of what gets ended. A
+// surviving one would keep the DNS port, so the next could not bind
+// and the update would look like a failed install.
 func endSupervisor() {
 	_ = logx.RunLogged("schtasks", "/end", "/tn", winTaskName)
 	_, _ = powershell(`Get-CimInstance Win32_Process -Filter "Name='egress.exe'" -ErrorAction SilentlyContinue | ` +
