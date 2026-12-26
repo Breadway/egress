@@ -193,7 +193,17 @@ type ProbeResult struct {
 	// response is the site's own. A refusal status alone is not a block: an
 	// application can answer 403 to a probe while the path reaches it fine.
 	BlockPage string
+	// Untrusted is set when the certificate's issuer is unknown. On an exit's
+	// own network that is what TLS interception looks like. The cloud exit has
+	// no filter in front of it, so there it is only a badly configured site.
+	Untrusted bool
 	Err       error
+}
+
+// Refused reports an answer that many sites give to a datacenter address and
+// not to a home one.
+func (r ProbeResult) Refused() bool {
+	return r.Status == 403 || r.Status == 429 || r.Status == 451
 }
 
 // Works reports whether the path reaches the site. A filter's block page is a
@@ -205,6 +215,11 @@ func (r ProbeResult) Works() bool {
 		return false
 	}
 	return r.Handshake
+}
+
+func untrustedIssuer(err error) bool {
+	var unknown x509.UnknownAuthorityError
+	return errors.As(err, &unknown)
 }
 
 func nameMismatch(err error) bool {

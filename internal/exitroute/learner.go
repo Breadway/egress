@@ -238,6 +238,11 @@ func (l *Learner) RunOnce(ctx context.Context) (Summary, error) {
 		seen[r.domain] = true
 		sum.Checked++
 		site := l.decide(ctx, r, handshakes, now)
+		if err := ctx.Err(); err != nil {
+			// Shutting down fails every probe. Leave the saved state alone, or
+			// each restart would send all sites back to be learned again.
+			return sum, err
+		}
 		if prev, ok := previous[r.domain]; !ok || prev.State != site.State || prev.Exit != site.Exit {
 			sum.Changed++
 			l.opts.Logf("exit: %s is %s%s (cloud %d%s)", site.Domain, site.State,
@@ -299,14 +304,20 @@ func (l *Learner) decide(ctx context.Context, r resolved, handshakes map[string]
 	if r.cloud.Err != nil {
 		site.CloudErr = r.cloud.Err.Error()
 	}
-	if r.cloud.Works() {
+	// A refusal from the site itself is still an answer, so the cloud exit
+	// stays the fallback. An exit that gets a real page is better.
+	cloudOK := r.cloud.Works() || r.cloud.Untrusted
+	serves := func(res ProbeResult) bool {
+		return res.Works() && !(cloudOK && res.Refused())
+	}
+	if cloudOK && !r.cloud.Refused() {
 		l.release(l.unshared(r.domain, r.prefixes))
 		site.State = SiteCloud
 		return site
 	}
 
 	owner := l.ownerOf(r.prefixes)
-	if prev, ok := l.state.Sites[r.domain]; ok && prev.State == SiteUnserved &&
+	if prev, ok := l.state.Sites[r.domain]; ok && (prev.State == SiteUnserved || cloudOK && prev.State == SiteCloud) &&
 		now.Sub(prev.Verified) < l.opts.RetryUnserved && owner == "" && !l.exitsChanged {
 		// Churning every exit for a name nothing can serve helps nobody. Keep
 		// the verdict until the retry window passes; the cloud check above
@@ -316,7 +327,7 @@ func (l *Learner) decide(ctx context.Context, r resolved, handshakes map[string]
 		return prev
 	}
 	if owner != "" && l.healthy(owner, handshakes, now) {
-		if l.probeAny(ctx, r.domain, r.ips, 0).Works() {
+		if serves(l.probeAny(ctx, r.domain, r.ips, 0)) {
 			site.State, site.Exit = SiteExit, owner
 			return site
 		}
@@ -339,13 +350,17 @@ func (l *Learner) decide(ctx context.Context, r resolved, handshakes map[string]
 			continue
 		}
 		l.assign(r.prefixes, exit.ID)
-		if l.probeAny(ctx, r.domain, r.ips, 0).Works() {
+		if serves(l.probeAny(ctx, r.domain, r.ips, 0)) {
 			site.State, site.Exit = SiteExit, exit.ID
 			return site
 		}
 	}
 
 	l.release(l.unshared(r.domain, r.prefixes))
+	if cloudOK {
+		site.State = SiteCloud
+		return site
+	}
 	// Every exit refused. Ask the direct path once more before publishing the
 	// verdict: the cloud probe ran before the exits were tried, and a site
 	// that answers directly must not be labelled blocked. Releasing above also
@@ -442,7 +457,7 @@ func (l *Learner) probeConn(ctx context.Context, conn net.Conn, domain string) P
 	if err := tc.HandshakeContext(ctx); err != nil {
 		// A certificate that names another host still proves the path got
 		// somewhere; that address just is not a website for this name.
-		return ProbeResult{Handshake: nameMismatch(err), Err: err}
+		return ProbeResult{Handshake: nameMismatch(err), Untrusted: untrustedIssuer(err), Err: err}
 	}
 	req := "GET / HTTP/1.1\r\nHost: " + domain + "\r\nUser-Agent: " + probeUserAgent +
 		"\r\nAccept: */*\r\nAccept-Language: en-US,en;q=0.9\r\nConnection: close\r\n\r\n"
