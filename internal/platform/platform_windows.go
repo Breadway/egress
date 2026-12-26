@@ -989,6 +989,9 @@ func uninstallTunnel(name string) {
 }
 
 func powershell(script string) (string, error) {
+	// PowerShell 7 exports a module path that Windows PowerShell cannot load
+	// its own modules from. Without the variable it uses its default.
+	_ = os.Unsetenv("PSModulePath")
 	out, err := logx.ExecLogged("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
 	if err != nil {
 		return "", fmt.Errorf("powershell: %v (%s)", err, logx.Truncate(string(out), 400))
