@@ -281,7 +281,12 @@ func (p *Proxy) forwardMITM(client *tls.Conn, req *http.Request, host, target st
 		// streams. There is no HTML to inspect. The buffered reader may hold
 		// the first frames, so pipe through it.
 		fmt.Fprintf(client, "HTTP/1.1 101 Switching Protocols\r\n")
-		if err := resp.Header.Write(client); err != nil {
+		err := resp.Header.Write(client)
+		if err == nil {
+			// Header.Write leaves out the blank line that ends the headers.
+			_, err = io.WriteString(client, "\r\n")
+		}
+		if err != nil {
 			resp.Body.Close()
 			upTLS.Close()
 			return false, err

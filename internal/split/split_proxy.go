@@ -956,14 +956,20 @@ func pipeConns(a, b net.Conn) {
 	done := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(b, a)
-		if tcp, ok := b.(*net.TCPConn); ok {
-			_ = tcp.CloseWrite()
-		}
+		closeWrite(b)
 		close(done)
 	}()
 	_, _ = io.Copy(a, b)
-	if tcp, ok := a.(*net.TCPConn); ok {
-		_ = tcp.CloseWrite()
-	}
+	closeWrite(a)
 	<-done
+}
+
+// closeWrite tells the other end that no more data is coming, over TCP or TLS.
+func closeWrite(c net.Conn) {
+	if buffered, ok := c.(*bufferedConn); ok {
+		c = buffered.Conn
+	}
+	if half, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = half.CloseWrite()
+	}
 }
