@@ -11,7 +11,8 @@ import (
 func announceExit(t *testing.T, s *server, key, endpoint string) *httptest.ResponseRecorder {
 	t.Helper()
 	body := `{"endpoint":` + strconvQuote(endpoint) + `,"path":"/peer-exit"}`
-	r := httptest.NewRequest(http.MethodPost, "/api/exit/announce?k="+key, strings.NewReader(body))
+	r := httptest.NewRequest(http.MethodPost, "/api/exit/announce", strings.NewReader(body))
+	signAs(t, s, r, key)
 	w := httptest.NewRecorder()
 	s.apiExitAnnounce(w, r)
 	return w
@@ -103,7 +104,8 @@ func TestExitAnnounceCanBeWithdrawn(t *testing.T) {
 	if w := announceExit(t, s, "alice-key", "203.0.113.9:7443"); w.Code != http.StatusOK {
 		t.Fatalf("announce = %d", w.Code)
 	}
-	r := httptest.NewRequest(http.MethodDelete, "/api/exit/announce?k=alice-key", nil)
+	r := httptest.NewRequest(http.MethodDelete, "/api/exit/announce", nil)
+	signAs(t, s, r, "alice-key")
 	w := httptest.NewRecorder()
 	s.apiExitAnnounce(w, r)
 	if w.Code != http.StatusNoContent {

@@ -152,30 +152,44 @@ func (a *agent) apply(c claim) error {
 	}
 	conf := string(raw)
 	byPub, byIP := parsePeers(conf)
+	configured := false
 	if allowed, ok := byPub[c.PubKey]; ok {
-		if containsPrefix(allowed, c.IP+"/32") {
-			return nil // already applied
+		if !containsPrefix(allowed, c.IP+"/32") {
+			return fmt.Errorf("public key already bound to another address")
 		}
-		return fmt.Errorf("public key already bound to another address")
+		// An earlier attempt may have failed after this append, so the live
+		// peer and the relay credential below still have to be applied.
+		configured = true
 	}
 	if key, ok := byIP[c.IP]; ok && key != c.PubKey {
 		return fmt.Errorf("address %s is in use", c.IP)
 	}
 
-	block := fmt.Sprintf("\n# enrolled %s %s\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/32\n",
-		c.ID, time.Now().UTC().Format(time.RFC3339), c.PubKey, c.IP)
-	if !strings.HasSuffix(conf, "\n") {
-		block = "\n" + block
-	}
-	if err := appendFile(a.conf, block, 0600); err != nil {
-		return err
+	if !configured {
+		block := fmt.Sprintf("\n# enrolled %s %s\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/32\n",
+			c.ID, time.Now().UTC().Format(time.RFC3339), c.PubKey, c.IP)
+		if !strings.HasSuffix(conf, "\n") {
+			block = "\n" + block
+		}
+		if err := appendFile(a.conf, block, 0600); err != nil {
+			return err
+		}
 	}
 	// The live peer is what makes it work now; the config only covers a restart.
-	if out, err := exec.Command("wg", "set", a.dev, "peer", c.PubKey, "allowed-ips", c.IP+"/32").CombinedOutput(); err != nil {
-		return fmt.Errorf("wg set: %v: %s", err, strings.TrimSpace(string(out)))
+	if err := setLivePeer(a.dev, c.PubKey, c.IP+"/32"); err != nil {
+		return err
 	}
 	if err := addRelayUser(a.auth, c.RelayUser, c.RelayPass); err != nil {
 		return err
+	}
+	return nil
+}
+
+// setLivePeer is a variable so tests can avoid the live interface.
+var setLivePeer = func(dev, pubkey, allowed string) error {
+	out, err := exec.Command("wg", "set", dev, "peer", pubkey, "allowed-ips", allowed).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("wg set: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -258,13 +272,19 @@ func containsPrefix(list, want string) bool {
 	return false
 }
 
+// addRelayUser appends one credential. The relay reads the file through its
+// group, so it must stay 0640.
 func addRelayUser(path, user, pass string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), user+":") {
+		line = strings.TrimSpace(line)
+		if line == user+":"+pass {
+			return os.Chmod(path, 0640)
+		}
+		if strings.HasPrefix(line, user+":") {
 			return fmt.Errorf("relay user already exists")
 		}
 	}
@@ -272,10 +292,10 @@ func addRelayUser(path, user, pass string) error {
 	if len(raw) > 0 && !strings.HasSuffix(string(raw), "\n") {
 		line = "\n" + line
 	}
-	if err := appendFile(path, line, 0600); err != nil {
+	if err := appendFile(path, line, 0640); err != nil {
 		return err
 	}
-	return os.Chmod(path, 0600)
+	return os.Chmod(path, 0640)
 }
 
 func appendFile(path, data string, mode os.FileMode) error {

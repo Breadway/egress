@@ -453,25 +453,48 @@ func defaultInterface() (string, error) {
 // the internet with the exit's address. It is idempotent; the rule is left in
 // place when the process exits, because removing it would drop established
 // flows the moment the operator restarts the server.
+//
+// Clients borrow the internet connection, not the network behind it, so
+// private destinations are dropped ahead of the accept rule.
 func ensureExitNAT(dev, wan string) error {
-	if err := logx.RunLogged("sysctl", "-w", "net.ipv4.ip_forward=1"); err != nil {
+	return ensureExitNATWith(logx.RunLogged, dev, wan)
+}
+
+// exitBlockedRanges matches what socksrelay refuses to dial.
+var exitBlockedRanges = []string{
+	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+	"172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4",
+}
+
+func ensureExitNATWith(run func(string, ...string) error, dev, wan string) error {
+	if err := run("sysctl", "-w", "net.ipv4.ip_forward=1"); err != nil {
 		return err
 	}
 	rule := []string{
 		"-t", "nat", "-C", "POSTROUTING",
 		"-s", core.TunnelSubnet, "-o", wan, "-j", "MASQUERADE",
 	}
-	if err := logx.RunLogged("iptables", rule...); err != nil {
+	if err := run("iptables", rule...); err != nil {
 		add := append([]string{"-t", "nat", "-I", "POSTROUTING", "1"}, rule[4:]...)
-		if err := logx.RunLogged("iptables", add...); err != nil {
+		if err := run("iptables", add...); err != nil {
 			return err
 		}
 	}
 	forward := []string{"-C", "FORWARD", "-s", core.TunnelSubnet, "-o", wan, "-j", "ACCEPT"}
-	if err := logx.RunLogged("iptables", forward...); err != nil {
+	if err := run("iptables", forward...); err != nil {
 		add := append([]string{"-I", "FORWARD", "1"}, forward[2:]...)
-		if err := logx.RunLogged("iptables", add...); err != nil {
+		if err := run("iptables", add...); err != nil {
 			return err
+		}
+	}
+	// Reinsert every time: a rule that merely exists can sit below an accept
+	// rule left by an earlier version. No client peer is added until this
+	// returns. Traffic back into the tunnel itself is not affected.
+	for _, dst := range exitBlockedRanges {
+		drop := []string{"-s", core.TunnelSubnet, "!", "-o", dev, "-d", dst, "-j", "DROP"}
+		_ = run("iptables", append([]string{"-D", "FORWARD"}, drop...)...)
+		if err := run("iptables", append([]string{"-I", "FORWARD", "1"}, drop...)...); err != nil {
+			return fmt.Errorf("block private destinations: %w", err)
 		}
 	}
 	return nil

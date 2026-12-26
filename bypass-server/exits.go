@@ -147,7 +147,11 @@ func (s *server) adminExits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
-		_ = r.ParseForm()
+		r.Body = http.MaxBytesReader(w, r.Body, maxFormBody)
+		if err := r.ParseForm(); err != nil || !s.checkCSRF(r) {
+			http.Error(w, "bad request", http.StatusForbidden)
+			return
+		}
 		id := r.FormValue("id")
 		enable := r.FormValue("action") == "enable"
 		reg, err := loadExitRegistry(exitRegistryPath())
@@ -227,11 +231,11 @@ func (s *server) adminExits(w http.ResponseWriter, r *http.Request) {
 			if !exit.Enabled {
 				action, label = "enable", "Enable"
 			}
-			fmt.Fprintf(&b, `<tr><td><code>%s</code><br><span class="muted">%s</span></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td><form method="post" action="/admin/exits"><input type="hidden" name="id" value="%s"><input type="hidden" name="action" value="%s"><button type="submit">%s</button></form></td></tr>`,
+			fmt.Fprintf(&b, `<tr><td><code>%s</code><br><span class="muted">%s</span></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td><form method="post" action="/admin/exits"><input type="hidden" name="csrf" value="%s"><input type="hidden" name="id" value="%s"><input type="hidden" name="action" value="%s"><button type="submit">%s</button></form></td></tr>`,
 				template.HTMLEscapeString(exit.ID), template.HTMLEscapeString(exit.Label),
 				template.HTMLEscapeString(exit.Host), template.HTMLEscapeString(state),
 				template.HTMLEscapeString(handshake), prefixes, sites,
-				template.HTMLEscapeString(exit.ID), action, label)
+				s.csrfToken(r), template.HTMLEscapeString(exit.ID), action, label)
 		}
 		b.WriteString(`</tbody></table>`)
 		for _, exit := range reg.Exits {

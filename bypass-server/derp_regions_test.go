@@ -26,7 +26,8 @@ func getRegionPlan(t *testing.T, s *server) derpRegionPlan {
 
 func postRegion(t *testing.T, s *server, handler http.HandlerFunc, key, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	r := httptest.NewRequest(http.MethodPost, "/?k="+key, strings.NewReader(body))
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	signAs(t, s, r, key)
 	w := httptest.NewRecorder()
 	handler(w, r)
 	return w

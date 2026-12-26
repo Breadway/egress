@@ -67,10 +67,11 @@ A block seen on Linux calls the split controller's `MarkBlocked`, which adds
 the host's routes before the retry. That is what makes the retry leave through
 the tunnel instead of going direct again.
 
-To disable, delete `intercept-tls` from
-`C:\ProgramData\egress\` and remove the certificate from the machine root
-store (`certutil -delstore Root <thumbprint>`), then restart the proxy and the
-browser.
+To disable, run `egress intercept --remove-ca` elevated (through `sudo` from
+the account whose browser was set up, on Linux). It deletes the marker, takes
+the CA out of the system store and the browser NSS database, and deletes the CA
+key. Then restart the proxy or service and the browser. `egress remove` does
+the same.
 
 ## Scope and limits
 

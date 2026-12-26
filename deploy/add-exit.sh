@@ -125,10 +125,12 @@ tmp=/etc/wireguard/wgexit.conf.new
         'MTU = 1420' \
         'PostUp = sysctl -qw net.ipv4.ip_forward=1; ip route replace 10.88.0.0/24 dev %i' \
         "PostUp = iptables -C FORWARD -i %i -o $uplink -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i %i -o $uplink -j ACCEPT" \
+        'PostUp = for d in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4; do iptables -D FORWARD -i %i ! -o %i -d $d -j DROP 2>/dev/null || true; iptables -I FORWARD 1 -i %i ! -o %i -d $d -j DROP || exit 1; done' \
         "PostUp = iptables -C FORWARD -i $uplink -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i $uplink -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" \
         'PostUp = iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu' \
         "PostUp = iptables -t nat -C POSTROUTING -s 10.88.0.0/24 -o $uplink -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.88.0.0/24 -o $uplink -j MASQUERADE" \
         'PostDown = ip route del 10.88.0.0/24 dev %i 2>/dev/null || true' \
+        'PostDown = for d in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4; do iptables -D FORWARD -i %i ! -o %i -d $d -j DROP 2>/dev/null || true; done' \
         "PostDown = iptables -D FORWARD -i %i -o $uplink -j ACCEPT 2>/dev/null || true" \
         "PostDown = iptables -D FORWARD -i $uplink -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true" \
         'PostDown = iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true' \

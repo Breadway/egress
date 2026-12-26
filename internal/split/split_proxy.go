@@ -519,6 +519,8 @@ type Proxy struct {
 	// written to the profile or the log.
 	pathBlocks map[string]time.Time
 	pathOrder  []string
+	// rechecked is when each blocked host was last re-checked directly.
+	rechecked map[string]time.Time
 
 	probe     func(context.Context, string, ProbeOptions) ProbeResult
 	dial      func(context.Context, string, string) (net.Conn, error)
@@ -644,6 +646,45 @@ func (p *Proxy) TopDomains(limit int) []string {
 		out = append(out, it.name)
 	}
 	return out
+}
+
+// recheckEvery spaces the direct re-checks of one blocked host.
+const recheckEvery = time.Minute
+
+// recheckBlocked probes a blocked host in the background after its connection
+// had to go direct. The connect alone proves nothing, because many filters
+// accept TCP and only interfere with TLS. With the tunnel up a dial may have
+// used the tunnel's route, so it says nothing about the direct path.
+func (p *Proxy) recheckBlocked(host string) {
+	host = core.NormalizeDomain(host)
+	if _, forced := p.overrides.Forced(host); forced || p.tunnelReady() {
+		return
+	}
+	now := time.Now()
+	p.mu.Lock()
+	for name, at := range p.rechecked {
+		if now.Sub(at) >= recheckEvery {
+			delete(p.rechecked, name)
+		}
+	}
+	_, recent := p.rechecked[host]
+	if !recent {
+		if p.rechecked == nil {
+			p.rechecked = map[string]time.Time{}
+		}
+		p.rechecked[host] = now
+	}
+	p.mu.Unlock()
+	if recent {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if p.probeWithConfirm(ctx, host).State == StateAllowed {
+			p.noteRelayFallback(host)
+		}
+	}()
 }
 
 // noteRelayFallback records that a blocked domain worked directly, so a dead
@@ -806,7 +847,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			p.direct.Add(1)
 			if mode == StateBlocked {
-				p.noteRelayFallback(r.Host)
+				p.recheckBlocked(host)
 			}
 		}
 	} else {

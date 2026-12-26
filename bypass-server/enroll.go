@@ -341,93 +341,26 @@ func (s *server) adminDevices(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
+	created := ""
+	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, maxFormBody)
+		if err := r.ParseForm(); err != nil || !s.checkCSRF(r) {
+			http.Error(w, "bad request", http.StatusForbidden)
+			return
+		}
+		token, status, err := s.changeDevices(r)
+		if err != nil {
+			http.Error(w, err.Error(), status)
+			return
+		}
+		created = token
+	}
 	s.devicesMu.Lock()
 	reg, loadErr := loadDevices(s.devicesPath())
 	s.devicesMu.Unlock()
 
-	created := ""
-	if r.Method == http.MethodPost {
-		_ = r.ParseForm()
-		switch r.FormValue("action") {
-		case "invite":
-			token, err := newToken()
-			if err != nil {
-				http.Error(w, "could not create a token", http.StatusInternalServerError)
-				return
-			}
-			idRaw := make([]byte, 4)
-			_, _ = rand.Read(idRaw)
-			label := strings.TrimSpace(r.FormValue("label"))
-			if label == "" {
-				label = "unlabelled"
-			}
-			s.devicesMu.Lock()
-			reg.Devices = append(reg.Devices, device{
-				ID:        "d-" + hex.EncodeToString(idRaw),
-				Label:     label,
-				TokenHash: hashToken(token),
-				Status:    "issued",
-				Created:   time.Now().UTC().Format(time.RFC3339),
-				Expires:   time.Now().Add(enrollValidHours * time.Hour).UTC().Format(time.RFC3339),
-			})
-			sort.Slice(reg.Devices, func(i, j int) bool { return reg.Devices[i].Created > reg.Devices[j].Created })
-			err = saveDevices(s.devicesPath(), reg)
-			s.devicesMu.Unlock()
-			if err != nil {
-				http.Error(w, "could not save the invite", http.StatusInternalServerError)
-				return
-			}
-			created = token
-		case "circle":
-			id := r.FormValue("id")
-			circle := normalizeCircle(r.FormValue("circle"))
-			s.devicesMu.Lock()
-			changed := false
-			for i := range reg.Devices {
-				if reg.Devices[i].ID == id {
-					reg.Devices[i].Circle = circle
-					changed = true
-					break
-				}
-			}
-			if changed {
-				_ = saveDevices(s.devicesPath(), reg)
-			}
-			s.devicesMu.Unlock()
-		case "revoke":
-			id := r.FormValue("id")
-			s.devicesMu.Lock()
-			var target *device
-			for i := range reg.Devices {
-				if reg.Devices[i].ID == id {
-					target = &reg.Devices[i]
-					break
-				}
-			}
-			if target == nil {
-				s.devicesMu.Unlock()
-				http.Error(w, "no device with that id", http.StatusNotFound)
-				return
-			}
-			if err := s.revokeDevice(*target); err != nil {
-				s.devicesMu.Unlock()
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			kept := reg.Devices[:0]
-			for _, d := range reg.Devices {
-				if d.ID != id {
-					kept = append(kept, d)
-				}
-			}
-			reg.Devices = kept
-			_ = saveDevices(s.devicesPath(), reg)
-			s.devicesMu.Unlock()
-		}
-		reg, loadErr = loadDevices(s.devicesPath())
-	}
-
 	var b strings.Builder
+	csrf := `<input type="hidden" name="csrf" value="` + s.csrfToken(r) + `">`
 	b.WriteString(`<div class="admin-head"><h1>Devices</h1></div>`)
 	b.WriteString(adminSubnav("devices"))
 	b.WriteString(`<p>One-time invites. The device brings its own key.</p>`)
@@ -437,7 +370,7 @@ func (s *server) adminDevices(w http.ResponseWriter, r *http.Request) {
 	if loadErr != nil {
 		fmt.Fprintf(&b, `<p class="warn">Could not read devices.json: %s</p>`, template.HTMLEscapeString(loadErr.Error()))
 	}
-	b.WriteString(`<form method="post" action="/admin/devices" class="card tight"><input type="hidden" name="action" value="invite"><label for="invite-label">Label</label><input id="invite-label" name="label" placeholder="Ethan"><div class="actions"><button class="btn" type="submit">Create invite</button></div></form>`)
+	b.WriteString(`<form method="post" action="/admin/devices" class="card tight">` + csrf + `<input type="hidden" name="action" value="invite"><label for="invite-label">Label</label><input id="invite-label" name="label" placeholder="Ethan"><div class="actions"><button class="btn" type="submit">Create invite</button></div></form>`)
 	if len(reg.Devices) == 0 {
 		b.WriteString(`<p class="muted">No invites yet.</p>`)
 	} else {
@@ -455,18 +388,82 @@ func (s *server) adminDevices(w http.ResponseWriter, r *http.Request) {
 			if build == "" {
 				build = "&mdash;"
 			}
-			action := `<form method="post" action="/admin/devices" onsubmit="return confirm('Revoke this device? It disconnects immediately.')"><input type="hidden" name="action" value="revoke"><input type="hidden" name="id" value="` + template.HTMLEscapeString(d.ID) + `"><button class="btn ghost small" type="submit">Revoke</button></form>`
+			action := `<form method="post" action="/admin/devices" onsubmit="return confirm('Revoke this device? It disconnects immediately.')">` + csrf + `<input type="hidden" name="action" value="revoke"><input type="hidden" name="id" value="` + template.HTMLEscapeString(d.ID) + `"><button class="btn ghost small" type="submit">Revoke</button></form>`
 			addr := template.HTMLEscapeString(d.IP)
 			if addr == "" {
 				addr = `<span class="muted">unassigned</span>`
 			}
-			circle := `<form method="post" action="/admin/devices"><input type="hidden" name="action" value="circle"><input type="hidden" name="id" value="` + template.HTMLEscapeString(d.ID) + `"><input name="circle" value="` + template.HTMLEscapeString(circleOf(d)) + `" size="8"><button class="btn ghost small" type="submit">Set</button></form>`
+			circle := `<form method="post" action="/admin/devices">` + csrf + `<input type="hidden" name="action" value="circle"><input type="hidden" name="id" value="` + template.HTMLEscapeString(d.ID) + `"><input name="circle" value="` + template.HTMLEscapeString(circleOf(d)) + `" size="8"><button class="btn ghost small" type="submit">Set</button></form>`
 			fmt.Fprintf(&b, `<tr><td>%s</td><td>%s</td><td><span class="pill %s">%s</span></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
 				deviceCell, circle, class, esc(state), build, reportCell, pollCell, addr, action)
 		}
 		b.WriteString(`</tbody></table></div>`)
 	}
 	s.renderNav(w, true, "devices", "Devices", b.String())
+}
+
+// changeDevices applies one admin form action and returns the token of a new
+// invite. The registry is read and written under one lock, so an enrollment
+// that lands at the same time is not overwritten.
+func (s *server) changeDevices(r *http.Request) (string, int, error) {
+	s.devicesMu.Lock()
+	defer s.devicesMu.Unlock()
+	reg, err := loadDevices(s.devicesPath())
+	if err != nil {
+		return "", http.StatusInternalServerError, fmt.Errorf("could not read devices: %w", err)
+	}
+	created := ""
+	id := r.FormValue("id")
+	index := -1
+	for i := range reg.Devices {
+		if reg.Devices[i].ID == id {
+			index = i
+			break
+		}
+	}
+	action := r.FormValue("action")
+	if action != "invite" && index < 0 {
+		return "", http.StatusNotFound, fmt.Errorf("no device with that id")
+	}
+	switch action {
+	case "invite":
+		token, err := newToken()
+		if err != nil {
+			return "", http.StatusInternalServerError, fmt.Errorf("could not create a token")
+		}
+		idRaw := make([]byte, 4)
+		if _, err := rand.Read(idRaw); err != nil {
+			return "", http.StatusInternalServerError, fmt.Errorf("could not create a device id")
+		}
+		label := strings.TrimSpace(r.FormValue("label"))
+		if label == "" {
+			label = "unlabelled"
+		}
+		now := time.Now().UTC()
+		reg.Devices = append(reg.Devices, device{
+			ID:        "d-" + hex.EncodeToString(idRaw),
+			Label:     label,
+			TokenHash: hashToken(token),
+			Status:    "issued",
+			Created:   now.Format(time.RFC3339),
+			Expires:   now.Add(enrollValidHours * time.Hour).Format(time.RFC3339),
+		})
+		sort.Slice(reg.Devices, func(i, j int) bool { return reg.Devices[i].Created > reg.Devices[j].Created })
+		created = token
+	case "circle":
+		reg.Devices[index].Circle = normalizeCircle(r.FormValue("circle"))
+	case "revoke":
+		if err := s.revokeDevice(reg.Devices[index]); err != nil {
+			return "", http.StatusInternalServerError, err
+		}
+		reg.Devices = append(reg.Devices[:index], reg.Devices[index+1:]...)
+	default:
+		return "", http.StatusBadRequest, fmt.Errorf("bad action")
+	}
+	if err := saveDevices(s.devicesPath(), reg); err != nil {
+		return "", http.StatusInternalServerError, fmt.Errorf("could not save devices")
+	}
+	return created, http.StatusOK, nil
 }
 
 // deviceState is the one place that decides how healthy a device looks.

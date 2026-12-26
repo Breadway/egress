@@ -10,7 +10,8 @@ import (
 
 func announceDerpExit(t *testing.T, s *server, key string) *httptest.ResponseRecorder {
 	t.Helper()
-	r := httptest.NewRequest(http.MethodPost, "/api/exit/announce?k="+key, strings.NewReader(`{"transport":"derp"}`))
+	r := httptest.NewRequest(http.MethodPost, "/api/exit/announce", strings.NewReader(`{"transport":"derp"}`))
+	signAs(t, s, r, key)
 	w := httptest.NewRecorder()
 	s.apiExitAnnounce(w, r)
 	return w

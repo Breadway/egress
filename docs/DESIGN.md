@@ -379,8 +379,9 @@ download link there instead of receiving credentials second-hand. Applications f
 on Aegis for review in the session-based admin UI. The admin UI is tailnet-only
 through Tailscale Serve on :7221; the public host returns 404 for `/admin*`.
 
-Applications record the requested OS (Windows or Linux). Approving one queues
-it for `provision-pending.py` on hermes. The provisioner pulls the tailnet-only
+Applications record the requested OS (Windows or Linux). Approving one issues an
+enrollment invite. Only a reviewed application with no invite is queued for
+`provision-pending.py` on hermes. The provisioner pulls the tailnet-only
 admin API (`/admin/api/pending`, `/admin/api/claim`, `/admin/api/release`),
 claims one application, runs `new-device.sh --os <os>` and
 `publish-device.sh --application <id> --os <os>`, and repeats. Claims

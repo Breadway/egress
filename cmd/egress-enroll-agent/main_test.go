@@ -86,3 +86,39 @@ func TestAddRelayUserRefusesDuplicates(t *testing.T) {
 		t.Fatal("duplicate relay user accepted")
 	}
 }
+
+func TestRetryFinishesAPartialEnrollment(t *testing.T) {
+	dir := t.TempDir()
+	a := &agent{dir: dir, conf: filepath.Join(dir, "wg0.conf"), auth: filepath.Join(dir, "auth"), dev: "wg0"}
+	if err := os.WriteFile(a.conf, []byte("[Interface]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.auth, []byte("owner:pass\n"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	old := setLivePeer
+	defer func() { setLivePeer = old }()
+	setLivePeer = func(string, string, string) error { return os.ErrPermission }
+	if err := a.apply(validClaim()); err == nil {
+		t.Fatal("want the live peer failure")
+	}
+	live := 0
+	setLivePeer = func(string, string, string) error { live++; return nil }
+	for i := 0; i < 2; i++ {
+		if err := a.apply(validClaim()); err != nil {
+			t.Fatalf("retry %d: %v", i, err)
+		}
+	}
+	conf, _ := os.ReadFile(a.conf)
+	auth, _ := os.ReadFile(a.auth)
+	if live != 2 || strings.Count(string(conf), testPub) != 1 || strings.Count(string(auth), validClaim().RelayUser) != 1 {
+		t.Fatalf("live=%d\nconf:\n%s\nauth:\n%s", live, conf, auth)
+	}
+	info, err := os.Stat(a.auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0640 {
+		t.Fatalf("auth mode = %o, the relay group must be able to read it", info.Mode().Perm())
+	}
+}

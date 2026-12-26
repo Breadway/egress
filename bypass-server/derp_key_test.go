@@ -13,7 +13,8 @@ const testDerpKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 func announceDerp(t *testing.T, s *server, key, derp string) *httptest.ResponseRecorder {
 	t.Helper()
 	body, _ := json.Marshal(map[string]string{"pubkey": derp})
-	r := httptest.NewRequest(http.MethodPost, "/api/derp-key?k="+key, strings.NewReader(string(body)))
+	r := httptest.NewRequest(http.MethodPost, "/api/derp-key", strings.NewReader(string(body)))
+	signAs(t, s, r, key)
 	w := httptest.NewRecorder()
 	s.apiDerpKey(w, r)
 	return w
