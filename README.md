@@ -448,3 +448,9 @@ endpoint. `go test -short ./...` skips the live checks.
   default route, but the old adapter keeps its setting until reboot.
 - `10.88.0.2` is hermes. Do not reuse it for another device.
 - `10.88.0.1` is Aegis and `10.88.0.254` is the Microsoft relay.
+
+## License
+
+The project is licensed under the MIT License; see [LICENSE](LICENSE).
+
+Third-party components and their licences are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
