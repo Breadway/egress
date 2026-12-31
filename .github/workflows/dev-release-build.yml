@@ -46,6 +46,25 @@ jobs:
       - name: build
         run: cargo build --release --locked --manifest-path gui/src/Cargo.toml --target-dir target
 
+      - name: install cargo-about
+        run: cargo install cargo-about --locked --version 0.9.3
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: generate third-party notices
+        run: |
+          set -euo pipefail
+          cargo about generate --locked --manifest-path gui/src/Cargo.toml --config about.toml --output-file THIRD_PARTY_NOTICES.txt about.hbs
+          python3 scripts/generate-npm-notices.py /tmp/npm-notices.txt gui/frontend
+          printf '\n' >> THIRD_PARTY_NOTICES.txt
+          cat /tmp/npm-notices.txt >> THIRD_PARTY_NOTICES.txt
+          python3 scripts/generate-go-notices.py /tmp/go-notices.txt . bypass-server dnscloak socksrelay updateserver
+          printf '\n' >> THIRD_PARTY_NOTICES.txt
+          cat /tmp/go-notices.txt >> THIRD_PARTY_NOTICES.txt
+
       - name: stage artifacts
         run: |
           set -euo pipefail
@@ -55,6 +74,8 @@ jobs:
           sha256sum "dist/egress-gui-x86_64" | awk '{print $1}' > "dist/egress-gui-x86_64.sha256"
           cp packaging/egress-gui.desktop dist/
           cp bakery.toml dist/
+          cp "LICENSE" dist/
+          cp "THIRD_PARTY_NOTICES.txt" dist/
 
       - uses: actions/upload-artifact@v4
         with:

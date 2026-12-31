@@ -1,5 +1,6 @@
 [package]
 name = "egress-gui"
+license = "MIT"
 version = "0.5.8"
 description = "User app for egress private networking"
 authors = ["Breadway"]

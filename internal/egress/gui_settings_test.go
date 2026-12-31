@@ -25,6 +25,11 @@ func TestRelayRegionCode(t *testing.T) {
 	}
 }
 
+func previousMonth() string {
+	now := time.Now()
+	return time.Date(now.Year(), now.Month()-1, 1, 0, 0, 0, 0, now.Location()).Format("2006-01")
+}
+
 func TestShareUsagePersistsAndResetsMonthly(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("EGRESS_STATE_DIR", dir)
@@ -52,7 +57,7 @@ func TestShareUsagePersistsAndResetsMonthly(t *testing.T) {
 
 	// A new calendar month clears the total and the per-peer baselines.
 	reloaded.mu.Lock()
-	reloaded.month = time.Now().AddDate(0, -1, 0).Format("2006-01")
+	reloaded.month = previousMonth()
 	reloaded.mu.Unlock()
 	reloaded.Track("wg-test", nil)
 	reloaded.mu.Lock()
@@ -222,7 +227,7 @@ func TestShareUsageMonthRolloverKeepsBaselines(t *testing.T) {
 
 	usage := newShareUsage(50)
 	usage.mu.Lock()
-	usage.month = time.Now().AddDate(0, -1, 0).Format("2006-01")
+	usage.month = previousMonth()
 	usage.total = current
 	usage.last["peer"] = current
 	usage.mu.Unlock()
